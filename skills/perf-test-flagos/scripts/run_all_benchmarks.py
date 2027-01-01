@@ -17,11 +17,7 @@
 """
 Run all benchmark profiles and collect results.
 Run INSIDE the container (requires vllm server already running).
-Outputs JSON with all profile results and summary table.
-
-Usage:
-    python3 run_all_benchmarks.py --model <name> --tokenizer <path> \
-        [--port 8000] [--output-dir /data/results/perf]
+Outputs JSON to stdout; progress goes to stderr.
 """
 
 import argparse
@@ -31,17 +27,18 @@ import subprocess
 import sys
 
 DEFAULT_PROFILES = [
-    {"name": "short_prefill_short_decode", "input_len": 256,  "output_len": 128,  "num_prompts": 100},
-    {"name": "long_prefill_short_decode",  "input_len": 4096, "output_len": 128,  "num_prompts": 100},
-    {"name": "short_prefill_long_decode",  "input_len": 256,  "output_len": 1024, "num_prompts": 100},
-    {"name": "long_prefill_long_decode",   "input_len": 4096, "output_len": 1024, "num_prompts": 100},
-    {"name": "high_concurrency",           "input_len": 1024, "output_len": 512,  "num_prompts": 500},
+    {"name": "short_prefill_short_decode", "input_len": 256, "output_len": 128, "num_prompts": 100, "max_concurrency": 32},
+    {"name": "long_prefill_short_decode", "input_len": 4096, "output_len": 128, "num_prompts": 100, "max_concurrency": 32},
+    {"name": "short_prefill_long_decode", "input_len": 256, "output_len": 1024, "num_prompts": 100, "max_concurrency": 32},
+    {"name": "long_prefill_long_decode", "input_len": 4096, "output_len": 1024, "num_prompts": 100, "max_concurrency": 32},
+    {"name": "high_concurrency", "input_len": 1024, "output_len": 512, "num_prompts": 500, "max_concurrency": 64},
 ]
 
 
-def run_single_profile(profile, model, tokenizer, port, output_dir, extra_args=""):
+def run_single_profile(profile, model, tokenizer, port, output_dir, extra_args="", max_concurrency=None):
     """Run a single benchmark profile using run_benchmark.py."""
     script_dir = os.path.dirname(os.path.abspath(__file__))
+    concurrency = max_concurrency or profile.get("max_concurrency")
     cmd = [
         sys.executable, os.path.join(script_dir, "run_benchmark.py"),
         "--model", model,
@@ -51,33 +48,33 @@ def run_single_profile(profile, model, tokenizer, port, output_dir, extra_args="
         "--num-prompts", str(profile["num_prompts"]),
         "--profile-name", profile["name"],
         "--port", str(port),
+        "--result-dir", output_dir,
     ]
+    if concurrency:
+        cmd.extend(["--max-concurrency", str(concurrency)])
     if extra_args:
         cmd.extend(["--extra-args", extra_args])
 
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=660)
-        result = json.loads(proc.stdout)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=960)
+        result = json.loads(proc.stdout.strip().splitlines()[-1])
     except subprocess.TimeoutExpired:
         result = {"name": profile["name"], "status": "FAIL", "error": "Timed out"}
-    except (json.JSONDecodeError, Exception) as e:
-        result = {"name": profile["name"], "status": "FAIL", "error": str(e)}
+    except Exception as e:
+        result = {"name": profile["name"], "status": "FAIL", "error": f"Failed to parse result: {e}"}
 
-    # Save individual result
     if output_dir:
         os.makedirs(output_dir, exist_ok=True)
-        with open(os.path.join(output_dir, f"{profile['name']}.json"), "w") as f:
+        with open(os.path.join(output_dir, f"{profile['name']}.json"), "w", encoding="utf-8") as f:
             json.dump(result, f, indent=2)
 
     return result
 
 
 def format_summary_table(results):
-    """Format results as a markdown table."""
-    header = "| Profile | Input | Output | Prompts | Req/s | Tok/s | TTFT(ms) | TPOT(ms) | P99(ms) | Status |"
-    sep =    "|---------|-------|--------|---------|-------|-------|----------|----------|---------|--------|"
+    header = "| Profile | Input | Output | Prompts | Req/s | Tok/s | TTFT(ms) | TPOT(ms) | P99 E2EL(ms) | Status |"
+    sep = "|---------|-------|--------|---------|-------|-------|----------|----------|--------------|--------|"
     rows = [header, sep]
-
     for r in results:
         m = r.get("metrics", {})
         rows.append(
@@ -101,6 +98,7 @@ def main():
     parser.add_argument("--tokenizer", required=True, help="Tokenizer path")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--output-dir", default="/data/results/perf")
+    parser.add_argument("--max-concurrency", type=int, default=None, help="Override max concurrency for all profiles")
     parser.add_argument("--extra-args", default="")
     args = parser.parse_args()
 
@@ -109,7 +107,7 @@ def main():
         print(f"=== Running profile: {profile['name']} ===", file=sys.stderr)
         result = run_single_profile(
             profile, args.model, args.tokenizer, args.port,
-            args.output_dir, args.extra_args
+            args.output_dir, args.extra_args, args.max_concurrency,
         )
         results.append(result)
         print(f"=== Profile {profile['name']}: {result.get('status')} ===", file=sys.stderr)
