@@ -48,6 +48,10 @@
   - changed-files:
       - any-glob-to-any-file: "skills/vllm-plugin-fl-setup-flagos/**"
 
+"skill: sglang-plugin":
+  - changed-files:
+      - any-glob-to-any-file: "skills/sglang-plugin-fl-setup-flagos/**"
+
 "skill: skill-creator":
   - changed-files:
       - any-glob-to-any-file: "skills/skill-creator-flagos/**"

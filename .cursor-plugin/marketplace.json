@@ -24,6 +24,7 @@
         "./skills/model-migrate-flagos",
         "./skills/model-verify-flagos",
         "./skills/perf-test-flagos",
+        "./skills/sglang-plugin-fl-setup-flagos",
         "./skills/skill-creator-flagos",
         "./skills/tle-developer-flagos",
         "./skills/vllm-plugin-fl-setup-flagos"
