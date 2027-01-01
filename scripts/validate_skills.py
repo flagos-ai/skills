@@ -103,13 +103,22 @@ def parse_frontmatter(text: str) -> tuple[dict[str, str], list[str]]:
 
 
 def find_referenced_files(text: str) -> list[str]:
-    """Extract local file paths referenced in markdown links."""
+    """Extract local file paths referenced in markdown links or sibling backticks."""
     refs: list[str] = []
     for match in re.finditer(r"\[([^\]]*)\]\(([^)]+)\)", text):
-        path = match.group(2)
-        if not path.startswith("http") and not path.startswith("#"):
+        path = match.group(2).split("#")[0]
+        if path and not path.startswith("http"):
             refs.append(path)
-    return refs
+    # Also catch inline-code sibling skill paths like `../install-stack-flagos/SKILL.md`
+    # or `../env-verify/` that bypass markdown-link checks and silently break pipelines.
+    for match in re.finditer(r"`(\./[^`\s]+|\.\./[^`\s]+)`", text):
+        path = match.group(1).split("#")[0]
+        if "<" in path or ">" in path or "$" in path:
+            continue
+        # Only check sibling skill directories under skills/ (../<name-flagos>/...)
+        if path.startswith("../") and re.match(r"^\.\./[a-z0-9][a-z0-9-]*(/|$)", path):
+            refs.append(path.rstrip("/"))
+    return list(dict.fromkeys(refs))
 
 
 def validate_skill(skill_dir: Path) -> tuple[list[str], list[str]]:
@@ -210,13 +219,13 @@ def print_results(skill_dirs: list[Path], all_errors: list[str], all_warnings: l
             print(f"  Errors ({len(skill_errors)}):")
             for e in skill_errors:
                 # Strip prefix for cleaner output
-                msg = e[len(f"{skill_dir.name}: "):] if e.startswith(f"{skill_dir.name}: ") else e
+                msg = e[len(f"{skill_dir.name}: "):] if e.startswith(f"{skill_dir.name}:") else e
                 print(f"    ✗ {msg}")
 
         if skill_warnings:
             print(f"  Warnings ({len(skill_warnings)}):")
             for w in skill_warnings:
-                msg = w[len(f"{skill_dir.name}: "):] if w.startswith(f"{skill_dir.name}: ") else w
+                msg = w[len(f"{skill_dir.name}: "):] if w.startswith(f"{skill_dir.name}:") else w
                 print(f"    ⚠ {msg}")
 
         if not skill_errors and not skill_warnings:
