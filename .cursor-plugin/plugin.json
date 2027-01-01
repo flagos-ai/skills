@@ -1,8 +1,8 @@
 {
   "name": "flagos-skills",
   "skills": "skills",
-  "description": "Agent skills for the FlagOS multi-chip AI inference platform. Includes kernel generation and optimization, model migration, environment verification, vendor onboarding, and more.",
-  "version": "1.1.0",
+  "description": "FlagOS 2.3 agent skills for multi-chip model adaptation and deployment on domestic and mainstream AI accelerators: vLLM/SGLang plugin setup, model migration, A/B verification, performance benchmarking, and Triton kernel generation.",
+  "version": "1.2.0",
   "author": {
     "name": "FlagOS Contributors"
   },
@@ -12,7 +12,11 @@
   "keywords": [
     "flagos",
     "multi-chip",
+    "multi-chip-adaptation",
+    "domestic-ai-chips",
+    "flagos-2.3",
     "vllm",
+    "sglang",
     "model-migration",
     "kernel-generation",
     "triton",
@@ -20,6 +24,9 @@
     "inference",
     "gpu",
     "npu",
-    "deployment"
+    "deployment",
+    "ascend",
+    "hygon",
+    "benchmarking"
   ]
 }
