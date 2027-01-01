@@ -146,6 +146,8 @@ python scripts/review_operator.py --local --json > findings.json
 
 运行 31 条结构化规则（详见 `references/review-rules-structural.md`），输出 findings JSON。
 
+> **FlagOS 2.3 / FlagGems v5.5.0 CI 门禁补充：** `review_operator.py` 是社区静态规则检查器，不能替代官方 CI。评审提交到 FlagGems v5.5.0 的 PR 时，同时运行 `flaggems-pr-submit-flagos/scripts/check_ci_v55.py`（传 `--base <PR base SHA> --head <PR head SHA>` 走 git diff 模式）核对官方 `rule-check.yaml` 的 7 项必需门禁：`check_operators_yaml.py`（新 ID stage >= 5.6、labels 不强制 KernelGen）、`check_init_exports.py`、`check_backend_imports.py`、`check_kernelgen_tests.py`（禁 `use_gems()`）、`check_operator_markers.py`、`check_aten_operators.py`、`check_no_torch_fallback.py`。
+
 **这是 skill 的核心功能，只检查格式规范，不检查算子正确性。**
 
 模型不需要做任何额外的人工判断或代码分析，直接使用脚本输出的 findings 即可。
@@ -188,7 +190,7 @@ python scripts/post_review.py <PR_NUMBER> --findings findings.json --dry-run
 
 | 类别 | Rule ID | 检查内容 |
 |------|---------|---------|
-| Kernel | KERNEL_HEADER | KernelGen 首行 |
+| Kernel | KERNEL_HEADER | KernelGen 头块注释（辅助规则；非官方 CI 门禁，手写算子豁免，位置在版权头后前 25 行内） |
 | Kernel | KERNEL_NO_PRINT | 无 print() |
 | Kernel | KERNEL_NO_DUP_FUNC | 无重复函数 |
 | Kernel | KERNEL_NO_FALLBACK | 无 torch.op() 递归 |
