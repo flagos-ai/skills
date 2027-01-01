@@ -14,9 +14,10 @@
  limitations under the License.
  -->
 
+
 # Pipeline State Schema
 
-State object that flows between skills during orchestrated execution.
+State object that flows between skills during orchestrated execution on FlagOS 2.3.
 
 ## Schema
 
@@ -24,29 +25,27 @@ State object that flows between skills during orchestrated execution.
 {
   "container": "<CONTAINER_NAME>",
   "vendor": "<GPU_VENDOR>",
+  "release": "FlagOS 2.3",
 
   "install_stack": {
     "status": "PASS | PARTIAL | FAIL",
     "gate_passed": true,
     "packages": {
       "vllm": "PASS | FAIL",
-      "flagtree": "PASS | FAIL | SKIPPED",
-      "flaggems": "PASS | FAIL | SKIPPED",
-      "flagcx": "PASS | FAIL | SKIPPED",
+      "flagtree": "PASS | FAIL",
+      "flaggems": "PASS | FAIL",
+      "flagcx": "PASS | SKIPPED | FAIL",
       "vllm_plugin_fl": "PASS | FAIL"
     },
-    "flagcx_path": "/tmp/FlagCX | null",
-    "network": {"github_mirror": true, "pypi_mirror": true},
-    "python_version": "3.11",
-    "glibc_version": "2.34",
+    "flagcx_path": null,
+    "python_version": "3.12",
+    "arch": "x86_64",
     "errors": []
   },
 
   "env_verify": {
-    "status": "PASS | FAIL",
-    "phase_a": "PASS | FAIL",
-    "phase_b": "PASS | FAIL",
-    "errors": []
+    "status": "PASS | FAIL | SKIPPED",
+    "note": "Optional smoke check; SKIPPED when no smoke model supplied"
   },
 
   "model_verify": {
@@ -72,33 +71,19 @@ State object that flows between skills during orchestrated execution.
 
 ## Gate Logic
 
-```
-install-stack gate_passed == false  →  STOP pipeline (status: FAIL)
-install-stack gate_passed == true   →  continue
-
-env-verify fatal error (segfault/OOM/device not found)  →  STOP
-env-verify non-fatal error                              →  continue (record)
-
-model-verify recommended_stack == "none" (Run A failed)  →  STOP
-model-verify recommended_stack == "base" or "full"       →  continue
-
-perf-test always runs if model-verify passed Run A
-```
+- `install_stack.gate_passed == false` → **STOP** (`status: FAIL`).
+- `env_verify.status == "SKIPPED"` → continue (optional step).
+- `env_verify` fatal device/driver error → STOP; non-fatal error → record and continue.
+- `model_verify.recommended_stack == "none"` (Run A native baseline failed) → **STOP** (`status: FAIL`).
+- `model_verify.recommended_stack` of `full` or `base` → continue to `perf_test` with matching flags.
 
 ## Data Flow Between Skills
 
-```
-flagrelease (orchestrator)
-    │
-    ├── passes to install-stack:  container, vendor
-    │   receives:                 install report (packages, gate, flagcx_path)
-    │
-    ├── passes to env-verify:     container, install results
-    │   receives:                 env verification report
-    │
-    ├── passes to model-verify:   container, vendor, install results, env results
-    │   receives:                 model report, recommended_stack, model_path, tp_size
-    │
-    └── passes to perf-test:      container, model_path, tp_size, recommended_stack
-        receives:                 perf report with metrics table
-```
+- Orchestrator → `install-stack-flagos`: `container`, `vendor`, `vllm_target`
+  ← `packages`, `gate_passed`, `flagcx_path`
+- Orchestrator → `model-verify-flagos`: `container`, `vendor`, `model_path`, `tp_size`,
+  install results (`flagtree`/`flaggems` availability, `flagcx_path`)
+  ← `run_a`, `run_b`, `recommended_stack`, `diff_offline`, `diff_serve`
+- Orchestrator → `perf-test-flagos`: `container`, `model_path`, `tp_size`,
+  `recommended_stack` and its corresponding flags (`VLLM_PLUGINS`, `USE_FLAGGEMS`, `FLAGCX_PATH`)
+  ← `status`, `profiles_passed`, `summary_table`
