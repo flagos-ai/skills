@@ -16,6 +16,7 @@
         "./skills/flaggems-pr-review-flagos",
         "./skills/flaggems-pr-submit-flagos",
         "./skills/flagrelease-entrance-flagos",
+        "./skills/ggml-fl-setup-flagos",
         "./skills/gpu-container-setup-flagos",
         "./skills/install-stack-flagos",
         "./skills/kernelgen-flagos",
