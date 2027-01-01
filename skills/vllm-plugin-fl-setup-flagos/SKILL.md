@@ -225,7 +225,7 @@ export USE_FLAGGEMS=1
 ```
 
 3. Run offline inference. Parameterize `enforce_eager` by platform (Tsingmicro is
-eager-only on 0.32; follow vendor guide for Ascend/MUSA/Iluvatar graph settings):
+   eager-only on 0.32; follow vendor guide for Ascend/MUSA/Iluvatar graph settings):
 
 ```python
 from vllm import LLM, SamplingParams
@@ -242,7 +242,7 @@ if __name__ == "__main__":
 ```
 
 4. For service verification, start `vllm serve /path/to/model` with `VLLM_PLUGINS=fl`,
-check `curl http://127.0.0.1:8000/health` and send a `/v1/chat/completions` request.
+   check `curl http://127.0.0.1:8000/health` and send a `/v1/chat/completions` request.
 
 ## Troubleshooting
 
