@@ -1,20 +1,21 @@
 ---
 name: vllm-plugin-fl-setup-flagos
 description: >
-  Install and configure vLLM-Plugin-FL for multiple hardware backends including NVIDIA, Ascend
-  and etc. Use when setting up vllm-plugin-fl, configuring the environment for specific hardware
-  backend, installing dependencies, checking whether dependencies are installed successfully,
-  resolving runtime issues, and launching inference to verify successful model serving. Trigger
-  when the user says things like "setup vllm-plugin-fl", "install vllm-plugin-fl",
-  "configure FL plugin", "set up FlagGems", or "set up FlagCX".
+  Install and configure vllm-plugin-FL for FlagOS 2.3 hardware backends using the
+  vLLM 0.32.0 + plugin v0.5.0 main line (or vLLM 0.24.0 + plugin v0.3.1 secondary line).
+  Covers NVIDIA native CUDA, non-NVIDIA empty builds, FlagTree 0.8.0, FlagGems v5.5.0,
+  optional FlagCX v0.15.0, runtime dispatch variables, and model verification. Use when
+  setting up vllm-plugin-fl, configuring a specific chip backend, resolving runtime
+  issues, or launching inference with the FL plugin.
 argument-hint: "[backend]"
 user-invocable: false
-compatibility: "Linux (Ubuntu 20.04+), Python 3.10+, vLLM v0.13.0, GPU with appropriate drivers"
+compatibility: "Linux, Python 3.10–3.13 (<3.14 per plugin pyproject), vLLM 0.32.0 (or 0.24.0), accelerator with vendor drivers"
 metadata:
-  version: "1.0.0"
+  version: "2.3.0"
   author: flagos-ai
-  category: environment-setup
-  tags: [vllm, vllm-plugin-fl, flaggems, flagcx, setup, installation]
+  category: "Deployment & Release"
+  sub_category: "Stack Installation"
+  tags: [vllm, vllm-plugin-fl, flaggems, flagcx, setup, installation, flagos-2.3]
 ---
 
 <!--
@@ -33,213 +34,234 @@ metadata:
  limitations under the License.
  -->
 
-
-# vLLM-Plugin-FL Setup
+# vLLM-Plugin-FL Setup (FlagOS 2.3)
 
 ## Overview
 
-vLLM-Plugin-FL extends vLLM to support model inference/serving across diverse hardware backends (NVIDIA, Ascend, MetaX, Iluvatar, etc.) via FlagOS's unified operator library FlagGems and communication library FlagCX. This skill covers installation, hardware-specific environment configuration, and dependency setup.
+vLLM-Plugin-FL extends vLLM to run model inference across heterogeneous accelerators
+using FlagOS's unified stack (FlagGems operators, FlagTree compiler, and optional
+FlagCX communication). It registers a vLLM platform plugin (`fl`) and general model
+hooks via Python entry points.
 
-## Prerequisites
+This skill targets **FlagOS 2.3 GA** per the community manifest
+`https://github.com/flagos-ai/community/blob/main/release/2.3/release-2.3.yaml` and
+FEP-0140:
 
-- Linux OS (Ubuntu 20.04+ recommended)
-- Python 3.10+
-- vLLM **v0.13.0** — install from the official [v0.13.0 release](https://github.com/vllm-project/vllm/tree/v0.13.0) or the fork [vllm-FL](https://github.com/flagos-ai/vllm-FL)
-- GPU with appropriate drivers (NVIDIA CUDA, Huawei Ascend, etc.)
-- `pip` package manager
-- Git
+- **Main line:** vLLM `0.32.0` + `vllm-plugin-FL` tag `v0.5.0` (12 vendor backends
+  listed in the plugin README support matrix plus EVAS extension platform).
+- **Secondary line:** vLLM `0.24.0` + `vllm-plugin-FL` tag `v0.3.1` (0.28 was skipped).
 
-Verify vLLM version before proceeding:
+### Version Rules
 
-```bash
-python -c "import vllm; print(vllm.__version__)"
-# Expected output: 0.13.0
-```
+| Component | Version / Tag | Install rule |
+|---|---|---|
+| vLLM | `0.32.0` main / `0.24.0` secondary | NVIDIA uses **official full CUDA** distribution. Non-NVIDIA uses **vendor wheel** or **source `empty` build**. Never install an `empty` build on NVIDIA. |
+| vllm-plugin-FL | `v0.5.0` / `v0.3.1` | `pip install --no-build-isolation --no-deps -e .` (no `requirements.txt` at these tags). |
+| FlagTree | `0.8.0+triton3.6` (or `3.5` on Ascend) | PyPI wheel version is `0.8.0` (NVIDIA) or `0.8.0+<suffix>`; use `install-stack-flagos` wheel selector. |
+| FlagGems | `v5.5.0` | Repo `flagos-ai/FlagGems`, `pip install --no-build-isolation --no-deps .`. |
+| FlagGems-vllm | `v0.3.0` | For explicit fused ops on vLLM 0.32; follow plugin `docs/flaggems-vllm.md`. |
+| FlagCX | `v0.15.0` | Optional; keep NCCL as default on NVIDIA unless FlagCX is explicitly required. |
 
 ## Installation Workflow
 
-### Step 1: Identify Hardware Backend
+### Step 1: Identify Backend and Pick the Official Platform Guide
 
 ```bash
-# NVIDIA GPU
-nvidia-smi
-
-# Huawei NPU
-npu-smi info
-
-# Moore Threads GPU
-mthreads-gmi
-
-# Iluvatar GPU
-ixsmi
+nvidia-smi          # NVIDIA
+npu-smi info        # Huawei Ascend
+mthreads-gmi        # Moore Threads
+ixsmi               # Iluvatar
+mx-smi              # MetaX
+hy-smi              # Hygon DCU (du)
+xpu-smi             # Kunlunxin
+efsmi               # Enflame
 ```
 
-### Step 2: Install vLLM-Plugin-FL
+Find the matching deployment guide in the plugin tag (`v0.5.0` for vLLM 0.32, `v0.3.1` for vLLM 0.24):
+`https://github.com/flagos-ai/vllm-plugin-FL/blob/v0.5.0/docs/usage/<guide>.md`
 
-First create a workspace directory and try cloning the source code:
+| Vendor | Guide file | Reference doc in this skill |
+|---|---|---|
+| NVIDIA | `nvidia.md` | Inline below |
+| Ascend | `ascend.md` | [references/npu.md](references/npu.md) |
+| MetaX | `metax.md` | Official guide |
+| T-Head (PPU) | `thead.md` | Official guide |
+| Iluvatar | `iluvatar.md` | [references/iluvatar_gpu.md](references/iluvatar_gpu.md) |
+| Enflame | `enflame.md` | Official guide |
+| Moore Threads | `musa.md` | [references/mthreads_gpu.md](references/mthreads_gpu.md) |
+| Hygon | `hygon.md` | FlagCX `USE_DU=1`, adaptor `du` |
+| Kunlunxin | `kunlunxin.md` | FlagCX `USE_KUNLUNXIN=1`, adaptor `klx` |
+| AMD | `amd.md` | New in 2.3; official guide |
+| Sunrise | `sunrise.md` | Official guide |
+| Tsingmicro | `tsingmicro.md` | Eager-only on 0.32; official guide |
+| EVAS | `evas.md` | Official guide (extension platform) |
+
+**Always prefer the vendor guide's image and preinstalled dependency versions.**
+Keep preinstalled PyTorch, vendor SDK and native extensions intact.
+
+### Step 2: Prepare vLLM (Reuse Compatible Install)
+
+Verify the installed vLLM base version:
+
+```bash
+python3 -c "import importlib.metadata as m; print(m.version('vllm'))"
+```
+
+If it already matches `0.32.0` (including vendor suffixes such as `0.32.0+empty` or
+`0.32.0+flagos`), **do not reinstall it**.
+
+If missing or mismatched:
+
+- **NVIDIA:** use full official CUDA vLLM `0.32.0` (e.g. base image `vllm/vllm-openai:v0.32.0-cu129`
+  or vendor CI image `harbor.baai.ac.cn/plugin/vllm-plugin-fl:v0.32.0-cuda-ci`).
+  Do not overwrite its native CUDA extensions with an `empty` package.
+- **Non-NVIDIA:** install the vendor's prebuilt `0.32.0` wheel from the platform guide,
+  or build upstream `v0.32.0` from source with the `empty` device target:
+
+```bash
+git clone --depth 1 -b v0.32.0 https://github.com/vllm-project/vllm.git
+cd vllm
+VLLM_TARGET_DEVICE=empty pip install -v --no-build-isolation --no-deps .
+```
+
+### Step 3: Install FlagTree 0.8.0 and FlagGems v5.5.0
+
+Install FlagTree **before** FlagGems. Use a verified wheel from FlagOS PyPI matching
+vendor, Python tag and CPU architecture (see `references/npu.md` for Ascend), or keep
+the vendor image's preinstalled FlagTree:
+
+```bash
+# Example: NVIDIA cp312 x86_64 base wheel on FlagOS PyPI
+python3 -m pip uninstall -y triton
+python3 -m pip install "flagtree==0.8.0" --no-deps \
+  --index-url=https://resource.flagos.net/repository/flagos-pypi-hosted/simple \
+  --trusted-host=resource.flagos.net
+```
+
+Do not install a second `triton` distribution over FlagTree afterwards.
+
+Install FlagGems from its 2.3 tag (never `pip install` unpinned dependencies that
+could replace torch or Triton):
+
+```bash
+pip install -U scikit-build-core==0.11 pybind11 ninja cmake
+cd ~/flagos-workspace
+git clone --depth 1 --branch v5.5.0 https://github.com/flagos-ai/FlagGems.git
+cd FlagGems
+pip install --no-build-isolation --no-deps .
+python3 -c "import flag_gems; print(flag_gems.__version__)"
+```
+
+For vLLM 0.32 fused operator coverage, check `docs/flaggems-vllm.md` at plugin tag
+`v0.5.0` for `FlagGems-vllm` (`v0.3.0` GA tag); it complements rather than replaces FlagGems.
+
+### Step 4: Install vllm-plugin-FL
+
+Clone the release tag explicitly — **do not** rely on a floating branch or README
+branch examples like `0.5.0-dev` when targeting GA:
 
 ```bash
 mkdir -p ~/flagos-workspace && cd ~/flagos-workspace
-git clone https://github.com/flagos-ai/vllm-plugin-FL
-```
-
-If `git clone` fails due to network issues, ask the user for their network proxy settings (e.g. `http_proxy` / `https_proxy`), configure the proxy, then retry the clone.
-
-Then install from the source directory:
-
-```bash
+git clone --depth 1 --branch v0.5.0 https://github.com/flagos-ai/vllm-plugin-FL.git
 cd vllm-plugin-FL
-pip install -r requirements.txt
-pip install --no-build-isolation .
-# Required to enable vLLM-Plugin-FL when running vLLM
+
+# Python-only installation (default; used by NVIDIA and FEP-0140 standard check)
+VLLM_VENDOR= python3 -m pip install --no-build-isolation --no-deps -e .
+```
+
+Only when the platform guide requires native extension `vllm_fl._C` (for example
+certain non-NVIDIA `empty`-vLLM graph/custom-op paths):
+
+```bash
+VLLM_VENDOR=cuda python3 -m pip install --no-build-isolation --no-deps -e .
+python3 -c "import vllm_fl._C"
+```
+
+Verify import, version and entry points:
+
+```bash
 export VLLM_PLUGINS='fl'
+python3 -c "import vllm_fl; from importlib.metadata import version; print(version('vllm-plugin-fl'))"
 ```
 
-Verify vLLM-Plugin-FL installation:
+Notes:
 
-```bash
-python -c "import vllm_fl; print('vllm-plugin-FL installed successfully')"
-```
+- Tag `v0.5.0` has **no `requirements.txt`** (`requirements/` directory holds
+  `cuda.txt`, `ascend.txt`, `iluvatar.txt`, `musa.txt` reference pins). Do not bulk-install
+  them over a validated container; install only missing pure-Python packages explicitly.
+- Enable the plugin explicitly with `export VLLM_PLUGINS='fl'`. Remember: leaving
+  `VLLM_PLUGINS` unset loads all installed plugins, while `VLLM_PLUGINS=""` disables them.
 
-### Step 3: Install FlagGems
+### Step 5: (Optional) Install FlagCX v0.15.0
 
-> **Ascend NPU users:** Before installing FlagGems, you **must** first install FlagTree. See [references/npu.md](references/npu.md) and complete the FlagTree installation step there before proceeding. Otherwise the FlagGems verification will fail repeatedly and keep reinstalling Triton.
-
-```bash
-# Install build dependencies
-pip install -U scikit-build-core==0.11 pybind11 ninja cmake
-
-# Clone FlagGems source code
-cd ~/flagos-workspace
-git clone https://github.com/flagos-ai/FlagGems
-```
-
-If `git clone` fails due to network issues, ask the user for their network proxy settings (e.g. `http_proxy` / `https_proxy`), configure the proxy, then retry the clone.
-
-Then install from the source directory:
-
-```bash
-cd FlagGems
-pip install --no-build-isolation .
-```
-
-Verify FlagGems installation:
-
-```bash
-python -c "import flag_gems; print('FlagGems installed successfully')"
-```
-
-### Step 4: (Optional) Install FlagCX
-
-FlagCX is a unified communication library for multi-device distributed inference, supporting both homogeneous and heterogeneous setups. Skip this step if running on a single device.
-
-> **Note:** Ascend NPU does not need FlagCX — skip this step for Ascend backends.
+Skip for single-device verification, and leave unset on NVIDIA unless intentionally
+using FlagCX. On Ascend, FlagCX is not needed for standard HCCL runs.
 
 ```bash
 cd ~/flagos-workspace
-git clone https://github.com/flagos-ai/FlagCX.git
-```
-
-If `git clone` fails due to network issues, ask the user for their network proxy settings (e.g. `http_proxy` / `https_proxy`), configure the proxy, then retry the clone.
-
-Then build and install from the source directory:
-
-```bash
+git clone --depth 1 --branch v0.15.0 https://github.com/flagos-ai/FlagCX.git
 cd FlagCX
-
 git submodule update --init --recursive
 
-# Build for your platform (e.g. USE_NVIDIA=1 for NVIDIA)
-make USE_NVIDIA=1
-
-export FLAGCX_PATH="$PWD"
-
-# Install Python binding (replace [xxx] with your platform: nvidia, ascend, etc.)
-cd plugin/torch/
-FLAGCX_ADAPTOR=[xxx] pip install --no-build-isolation .
+# Pythonic build from repository ROOT (do not cd plugin/torch — no setup.py there).
+# Choose adaptor from: nvidia, ascend, iluvatar, metax, musa, du (Hygon), klx (Kunlunxin),
+# enflame, tsm (Tsingmicro), sunrise, ppu (T-Head), amd, cambricon.
+FLAGCX_ADAPTOR=nvidia python3 -m pip install --no-build-isolation --no-deps .
+export FLAGCX_PATH="$PWD"   # Set at runtime only when FlagCX is used
+python3 -c "import flagcx; print('FlagCX installed')"
 ```
 
-Verify FlagCX installation:
+### Step 6: Runtime Configuration and Quick Test
+
+1. Ask the user for a local model path (for example `/models/Qwen3-4B` or a 2.3 baseline model).
+2. Set minimal environment for the FL plugin:
 
 ```bash
-python -c "import flagcx; print('FlagCX installed successfully')"
+export VLLM_PLUGINS=fl
+export USE_FLAGGEMS=1
+# Optional dispatch policy (defaults are usually best first):
+# export VLLM_FL_PREFER=flagos          # flagos | vendor | reference
+# export VLLM_FL_FLAGOS_BLACKLIST=...   # temporary per-op isolation
 ```
 
-### Step 5: Backend-Specific Setup
-
-Some hardware backends require additional setup. See the corresponding reference document:
-
-| Backend | Chip Vendor | Reference |
-|---------|-------------|-----------|
-| Ascend NPU | Huawei | [references/npu.md](references/npu.md) |
-| MetaX GPU | MetaX | TBD |
-| Iluvatar GPU (BI-V150) | Iluvatar | [references/iluvatar_gpu.md](references/iluvatar_gpu.md) |
-| Pingtouge-Zhenwu | Pingtouge | TBD |
-| Tsingmicro | Tsingmicro | TBD |
-| Moore Threads GPU | Moore Threads | [references/mthreads_gpu.md](references/mthreads_gpu.md) |
-| Hygon DCU | Hygon | TBD |
-
-## Quick Test
-
-1. Ask the user for the model name they want to test (e.g. `Qwen3-4B`, `DeepSeek-R1`).
-2. Search the machine for a local copy of that model:
-   ```bash
-   find / -maxdepth 5 -type d -name "<user_provided_model_name>" 2>/dev/null
-   ```
-3. If found, use the discovered path. If not found, tell the user and ask them to provide a different model name or a full local path, then repeat the search. If after 3 attempts no valid model is found, skip the quick test and inform the user to prepare a model before retrying.
-4. Ensure the FL plugin is enabled before running inference:
-   ```bash
-   export VLLM_PLUGINS='fl'
-   ```
-   For **Moore Threads GPU**, also set:
-   ```bash
-   export USE_FLAGGEMS=1
-   export FLAGCX_PATH=/workspace/FlagCX  # MUST point to the actual FlagCX installation directory; this is only an example
-   export VLLM_MUSA_ENABLE_MOE_TRITON=1
-   ```
-5. Once a valid model path is resolved, run offline batched inference to verify the full stack:
+3. Run offline inference. Parameterize `enforce_eager` by platform (Tsingmicro is
+   eager-only on 0.32; follow vendor guide for Ascend/MUSA/Iluvatar graph settings):
 
 ```python
 from vllm import LLM, SamplingParams
+from vllm.platforms import current_platform
 
-model_path = "<resolved_model_path>"
-prompts = [
-    "Hello, my name is",
-]
-sampling_params = SamplingParams(max_tokens=10, temperature=0.0)
-
-# For Moore Threads GPU, add: enforce_eager=True, block_size=64, attention_config={"backend": "TORCH_SDPA"}
-# For Iluvatar BI-V150, add: enforce_eager=True
-llm = LLM(model=model_path, max_num_batched_tokens=16384, max_num_seqs=2048)
-outputs = llm.generate(prompts, sampling_params)
-for output in outputs:
-    prompt = output.prompt
-    generated_text = output.outputs[0].text
-    print(f"Prompt: {prompt!r}, Generated text: {generated_text!r}")
+if __name__ == "__main__":
+    llm = LLM(
+        model="/path/to/model",
+        max_num_batched_tokens=16384,
+        enforce_eager=(current_platform.device_type in {"npu", "txda"}),
+    )
+    out = llm.generate(["Hello, my name is"], SamplingParams(max_tokens=32, temperature=0.0))
+    print(out[0].outputs[0].text)
 ```
 
+4. For service verification, start `vllm serve /path/to/model` with `VLLM_PLUGINS=fl`,
+   check `curl http://127.0.0.1:8000/health` and send a `/v1/chat/completions` request.
 
 ## Troubleshooting
 
-**Out of memory on model load**: Use `gpu_memory_utilization` parameter to limit memory. Start with 0.8 and adjust:
-```python
-from vllm import LLM
-llm = LLM(model="...", gpu_memory_utilization=0.8)
-```
-
-**FlagGems build failures**: Ensure build dependencies are installed (`scikit-build-core`, `pybind11`, `ninja`, `cmake`). Check that your compiler supports C++17.
-
-**Plugin not loaded**: If vLLM does not use the FL plugin, verify that `VLLM_PLUGINS='fl'` is set in your environment.
-
-**FlagCX communication errors**: Ensure `FLAGCX_PATH` is correctly set and the library was built for your platform. For NVIDIA, verify with `make USE_NVIDIA=1`.
-
-**Ascend-specific issues**: See [references/npu.md](references/npu.md) for Ascend NPU troubleshooting, including FlagTree setup and eager execution requirements.
-
-**Cannot connect to GitHub**: Ask the user for their network proxy settings (e.g. `http_proxy` / `https_proxy`), configure the proxy, then retry the `git clone` command.
+- **Plugin not loaded:** check `VLLM_PLUGINS` is not `""`, and run
+  `python3 -c "from importlib.metadata import entry_points; print(list(entry_points(group='vllm.platform_plugins', name='fl')))"`.
+- **Wrong plugin version:** `importlib.metadata.version('vllm-plugin-fl')` is not `0.5.0`
+  (or `0.3.1`). You likely installed an older wheel from a package index — reinstall from tag.
+- **`vllm._C` / custom-op import error on non-NVIDIA:** platform guide may require
+  `VLLM_VENDOR=cuda` native plugin build; rebuild with `VLLM_VENDOR=cuda` (do not do this on NVIDIA).
+- **FlagGems build or triton errors:** confirm FlagTree replaced stock `triton`
+  (`python3 -m pip show flagtree`), and do not install stock `triton` afterwards.
+- **FlagCX errors:** verify `FLAGCX_ADAPTOR` canonical name and `FLAGCX_PATH`; unset
+  `FLAGCX_PATH` to return to vendor default collective library (NCCL/HCCL).
+- **Incorrect output or crash on specific ops:** isolate with `VLLM_FL_FLAGOS_BLACKLIST`
+  (or `USE_FLAGGEMS=0` for ATen layer comparison) and run `model-verify-flagos`.
 
 ## References
 
-- [vLLM-Plugin-FL GitHub](https://github.com/flagos-ai/vllm-plugin-FL)
-- [FlagGems GitHub](https://github.com/flagos-ai/FlagGems)
-- [FlagCX GitHub](https://github.com/flagos-ai/FlagCX)
-- For non-NVIDIA chips, refer to the [references](references/) directory for hardware-specific configurations and setup instructions
+- [vLLM-Plugin-FL v0.5.0 README](https://github.com/flagos-ai/vllm-plugin-FL/tree/v0.5.0)
+- [Plugin dispatch environment variables](https://github.com/flagos-ai/vllm-plugin-FL/blob/v0.5.0/vllm_fl/dispatch/README.md)
+- [FlagOS 2.3 GA manifest](https://github.com/flagos-ai/community/blob/main/release/2.3/release-2.3.yaml)
+- [FEP-0140](https://github.com/flagos-ai/community/blob/main/fep/sig-framework/0140-vllm-multi-version-platform-compatibility.md)

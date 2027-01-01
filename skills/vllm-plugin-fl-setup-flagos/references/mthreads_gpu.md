@@ -14,42 +14,42 @@
  limitations under the License.
  -->
 
-# Additional Steps for Moore Threads GPU
+# Moore Threads (MUSA) Notes (FlagOS 2.3 / MUSA S5000 on vLLM 0.32.0)
 
-If using Moore Threads GPU, the following extra configuration applies on top of the main workflow. All source code repositories use the same `flagos-ai` GitHub organization as other backends — no separate forks are needed.
+Authoritative guide:
+`https://github.com/flagos-ai/vllm-plugin-FL/blob/v0.5.0/docs/usage/musa.md`
 
-## Installation Differences from NVIDIA
+## Installation Notes
 
-The main workflow (Steps 2–4) applies as-is with one difference:
+1. Keep the vendor image's PyTorch (`torch_musa`), MUSA SDK and MCCL/mudnn versions.
+2. Install non-NVIDIA `empty` or vendor vLLM `0.32.0`.
+3. FlagTree on Moore Threads uses suffix `mthreads3.6` on FlagOS PyPI:
+   `flagtree==0.8.0+mthreads3.6` (`cp310`, `linux_x86_64` in the published GA index).
+   Match container Python and CPU architecture before installing.
+4. Install FlagGems `v5.5.0` (`--no-deps`) and plugin tag `v0.5.0` with
+   `VLLM_VENDOR= pip install --no-build-isolation --no-deps -e .`.
+   Plugin `__init__` handles MUSA accelerator compatibility shims at platform
+   registration time.
 
-### FlagCX Build Flag (Step 4)
+## FlagCX (Optional)
 
-When building FlagCX, use `USE_MUSA=1` instead of `USE_NVIDIA=1`, and set the adaptor to `musa`:
+In FlagCX v0.15.0, Moore Threads uses:
+
+- Make flag: `USE_MUSA=1`
+- `FLAGCX_ADAPTOR=musa` (not `mthreads`)
+
+Install from repository root:
+`FLAGCX_ADAPTOR=musa USE_MUSA=1 python3 -m pip install --no-build-isolation --no-deps .`
+
+## Runtime Environment
 
 ```bash
-# In the FlagCX directory (from Step 4 of the main workflow)
-make USE_MUSA=1
-
-cd plugin/torch/
-FLAGCX_ADAPTOR=musa pip install --no-build-isolation .
-```
-
-## Environment Variables
-
-These must be set **in addition to** the standard `VLLM_PLUGINS='fl'` before launching vLLM:
-
-```bash
+export VLLM_PLUGINS=fl
 export USE_FLAGGEMS=1
-export FLAGCX_PATH=/path/to/FlagCX  # MUST point to the actual FlagCX installation directory
-export VLLM_MUSA_ENABLE_MOE_TRITON=1
 ```
 
-## Inference Notes
-
-Moore Threads requires additional parameters when constructing the `LLM` object:
-
-- `enforce_eager=True`
-- `block_size=64`
-- `attention_config={"backend": "TORCH_SDPA"}`
-
-> **Note:** First-time inference for some models may take a long time due to Triton kernel compilation.
+The plugin README on v0.32 states MUSA preserves upstream runner selection through
+the torch.cuda -> torch.musa shim. Do not hardcode `block_size=64` or `TORCH_SDPA`
+overrides from older releases unless the MUSA guide at tag `v0.5.0` specifies them.
+Set `FLAGCX_PATH` only when FlagCX collectives are intended; otherwise leave it unset
+so vendor communication defaults apply.

@@ -14,63 +14,49 @@
  limitations under the License.
  -->
 
-# Additional Steps for Iluvatar GPU (BI-V150)
+# Iluvatar GPU Notes (FlagOS 2.3 / BI-V150 on vLLM 0.32.0)
 
-If using Iluvatar BI-V150 GPU, the following extra configuration applies on top of the main workflow. All source code repositories use the same `flagos-ai` GitHub organization as other backends — no separate forks are needed.
+Authoritative guide:
+`https://github.com/flagos-ai/vllm-plugin-FL/blob/v0.5.0/docs/usage/iluvatar.md`
 
 ## Installation Differences from NVIDIA
 
-The main workflow (Steps 2–4) applies as-is with one difference:
+1. Install non-NVIDIA `empty` or vendor prebuilt vLLM `0.32.0` (never official CUDA wheel).
+2. FlagTree wheel for Iluvatar on FlagOS PyPI (2.3 GA `0.8.0` line):
+   `flagtree==0.8.0+iluvatar3.6` (`cp312`, `linux_x86_64`). Keep the vendor image's
+   preinstalled FlagTree/Triton if already pinned.
+3. Install FlagGems `v5.5.0` with `--no-deps`, then `vllm-plugin-FL` tag `v0.5.0`
+   with `VLLM_VENDOR= pip install --no-build-isolation --no-deps -e .` (or
+   `VLLM_VENDOR=cuda` only if the Iluvatar guide requires `vllm_fl._C`).
 
-### FlagCX Build Flag (Step 4)
+## FlagCX (Optional)
 
-When building FlagCX, use `USE_ILUVATAR_COREX=1` instead of `USE_NVIDIA=1`, and set the adaptor to `iluvatar_corex`:
+FlagCX v0.15.0 renamed Iluvatar build variables and adaptor names:
 
-```bash
-# In the FlagCX directory (from Step 4 of the main workflow)
-make USE_ILUVATAR_COREX=1
+| Item | Old (deprecated, do not use) | Current v0.15.0 value |
+|---|---|---|
+| Makefile flag | `USE_ILUVATAR_COREX=1` | `USE_ILUVATAR=1` |
+| Python adaptor | `iluvatar_corex` | `iluvatar` |
 
-cd plugin/torch/
-FLAGCX_ADAPTOR=iluvatar_corex pip install --no-build-isolation .
-```
-
-## Environment Variables
-
-These must be set **in addition to** the standard `VLLM_PLUGINS='fl'` before launching vLLM:
-
-```bash
-export VLLM_ENGINE_ITERATION_TIMEOUT_S=36000
-export VLLM_RPC_TIMEOUT=36000000
-export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3600
-```
-
-For enabling FlagOS operator overrides (e.g. attention backend, MoE), also set:
+Install from FlagCX v0.15.0 **repository root**:
 
 ```bash
-export VLLM_FL_FLAGOS_WHITELIST="attention_backend,unquantized_fused_moe_method"
-export VLLM_FL_OOT_WHITELIST="unquantized_fused_moe_method"
+git submodule update --init --recursive
+FLAGCX_ADAPTOR=iluvatar USE_ILUVATAR=1 \
+  python3 -m pip install --no-build-isolation --no-deps .
 ```
 
-## Inference Notes
+## Runtime Variables
 
-Iluvatar BI-V150 requires `enforce_eager=True` when launching inference:
-
-```python
-from vllm import LLM
-llm = LLM(model="<model_path>", enforce_eager=True)
-```
-
-Or via the CLI:
+Always enable the plugin explicitly:
 
 ```bash
-vllm serve <model_path> --enforce-eager --served-model-name <name> --port 8010
+export VLLM_PLUGINS=fl
 ```
 
-### Cross-Node Distributed Inference
-
-For multi-node inference, set the network interface environment variables:
-
-```bash
-export NCCL_SOCKET_IFNAME=<interface>   # e.g. ens1f0
-export GLOO_SOCKET_IFNAME=<interface>   # e.g. ens1f0
-```
+Timeout overrides (`VLLM_ENGINE_ITERATION_TIMEOUT_S`, `VLLM_RPC_TIMEOUT`,
+`VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS`) and `VLLM_FL_FLAGOS_WHITELIST` from older
+versions are **not** general defaults on vLLM 0.32 — apply them only if the current
+Iluvatar guide or a specific failure reproduction requires them. Prefer standard
+`VLLM_FL_FLAGOS_BLACKLIST` for excluding a verified problematic operator, and use
+`enforce_eager` per the platform guide when debugging graph issues.

@@ -17,47 +17,70 @@
 # Network & Mirror Configuration
 
 When running in China mainland, direct access to GitHub and PyPI may be slow or
-blocked. Use `scripts/detect_network.py` to auto-detect, or apply these rules.
+blocked. Use `scripts/detect_network.py` inside the container to detect network
+reachability.
 
-## Detection
+## Detection JSON Schema
 
-Run `scripts/detect_network.py` inside the container. It probes both endpoints
-and returns JSON with mirror config.
+`scripts/detect_network.py` prints a nested JSON object — read these exact keys
+(there are no top-level `GITHUB_PREFIX` or `PIP_INDEX` keys in the JSON):
 
-## GitHub Mirror
+```json
+{
+  "github": {
+    "direct_reachable": true,
+    "use_mirror": false,
+    "prefix": "https://github.com"
+  },
+  "pypi": {
+    "direct_reachable": true,
+    "use_mirror": false,
+    "index_flag": ""
+  }
+}
+```
 
-| Scenario | GITHUB_PREFIX |
-|----------|--------------|
-| Direct OK | `https://github.com` |
-| China mainland | `https://ghfast.top/https://github.com` |
+Extract into host shell variables before running `docker exec`:
 
-Usage: `git clone ${GITHUB_PREFIX}/<org>/<repo>`
-
-## PyPI Mirror
-
-| Scenario | PIP_INDEX |
-|----------|-----------|
-| Direct OK | *(empty)* |
-| China mainland | `-i https://pypi.tuna.tsinghua.edu.cn/simple` |
-
-Usage: `pip install ${PIP_INDEX} <package>`
-
-Persistent config (inside container):
 ```bash
-pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
+export GITHUB_PREFIX=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["github"]["prefix"])' "$NET_JSON")
+export PIP_INDEX=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["pypi"]["index_flag"])' "$NET_JSON")
 ```
 
-## FlagOS PyPI (for FlagTree)
+## GitHub Prefix
 
-Always use FlagOS PyPI for FlagTree regardless of network:
+| Scenario | `github.prefix` value |
+|----------|----------------------|
+| Direct OK | `https://github.com` |
+| Mirror needed | `https://ghfast.top/https://github.com` |
+
+Usage: `git clone ${GITHUB_PREFIX}/<org>/<repo>` (works for `flagos-ai` and `vllm-project`).
+
+## PyPI Index Flag
+
+| Scenario | `pypi.index_flag` value |
+|----------|------------------------|
+| Direct OK | *(empty string)* |
+| Mirror needed | `-i https://pypi.tuna.tsinghua.edu.cn/simple` |
+
+Usage: `python3 -m pip install ${PIP_INDEX} <build-tool-package>`.
+
+## FlagOS PyPI (for FlagTree wheels)
+
+Always use the FlagOS hosted PyPI simple index for FlagTree 0.8.0 wheels, regardless
+of public PyPI mirror choice (`select_flagtree_wheel.py` already outputs full `pip_args`):
+
+```text
+--index-url=https://resource.flagos.net/repository/flagos-pypi-hosted/simple --trusted-host=resource.flagos.net --no-deps
 ```
---index-url=https://resource.flagos.net/repository/flagos-pypi-hosted/simple
---trusted-host=resource.flagos.net
-```
+
+Note: the FlagOS hosted index contains FlagTree and `flag_gems` wheels, but does
+**not** currently host vLLM 0.32 wheels or `vllm-plugin-fl` 0.5.0 wheels — install
+those from official/vendor wheels or pinned git tags.
 
 ## Rules
 
 Every command that accesses GitHub or PyPI MUST:
-1. Use the configured mirror/proxy prefix
-2. Have a timeout (no hanging on bad network)
-3. On failure, report whether it's a network issue or a real error
+1. Use the selected mirror/proxy prefix or pip index flag.
+2. Have a timeout (no hanging on bad network).
+3. Report whether a failure is network-related or a real build/package incompatibility.
