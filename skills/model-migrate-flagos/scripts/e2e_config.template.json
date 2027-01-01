@@ -1,5 +1,5 @@
 {
-  "_comment": "E2E correctness verification config. Copy to e2e_config.json and fill in actual values.",
+  "_comment": "E2E config for FlagOS 2.3: GT = native upstream vLLM (VLLM_PLUGINS empty, plugin disabled); LOCAL = FL plugin stack (VLLM_PLUGINS=fl via serve.sh). Fill GT host/container/model paths.",
   "gt_machine": {
     "host": "<GT_HOST_IP>",
     "ssh_user": "root",
@@ -7,14 +7,15 @@
     "ssh_key": "~/.ssh/id_ed25519",
     "docker_container": "<CONTAINER_NAME>",
     "conda_env": "<CONDA_ENV>",
-    "vllm_port": 8122,
+    "vllm_port": 8123,
     "env_vars": {
-      "VLLM_FL_PREFER_ENABLED": "false",
+      "VLLM_PLUGINS": "",
+      "USE_FLAGGEMS": "0",
       "VLLM_USE_DEEP_GEMM": "0"
     },
-    "gpu_ids": "0,1,2,3,4,5,6,7",
-    "tensor_parallel_size": 8,
-    "extra_serve_args": "--trust-remote-code --load-format fastsafetensors"
+    "gpu_ids": "0",
+    "tensor_parallel_size": 1,
+    "extra_serve_args": "--trust-remote-code"
   },
   "local": {
     "vllm_port": 8122

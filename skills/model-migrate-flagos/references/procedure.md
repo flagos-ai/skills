@@ -14,375 +14,248 @@
  limitations under the License.
  -->
 
-# Migration Procedure
 
-## Goal
+# Migration / Model Enablement Procedure (FlagOS 2.3)
 
-Enable benchmarking **{{MODEL_DISPLAY_NAME}}** — the target command is `bash scripts/benchmark.sh {{MODEL_DISPLAY_NAME}}` (see `scripts/benchmark.sh` for exact flags).
+## Goal and Constraints
 
-## Constraints
+Enable **{{MODEL_DISPLAY_NAME}}** (`model_type = {{model_type}}`, arch `{{ModelClassName}}`)
+on **vllm-plugin-FL** (`{{plugin_tag}}`) with vLLM **{{vllm_version}}**, and verify token-level
+correctness against native vLLM.
 
-* vLLM version: **0.13.0**
-* Modify **only** `vllm-plugin-FL` (installed with `-e`)
-* Do NOT modify `/usr/local/lib` or `/models/`
-* Do NOT import code from **vLLM > 0.13.0**
-* Do NOT add any **extra environment variables** during final verification
-* Reuse existing plugin patterns (e.g. `qwen3_5`, `kimi_k25`, `qwen3_next`, `minicpmo`)
-* **Idempotent** — if target files already exist, overwrite with latest upstream (re-adapted). Safe to re-run.
+Hard constraints:
+- Target vLLM version is **`{{vllm_version}}`** (`0.32.0` main line with plugin `v0.5.0`, or `0.24.0` secondary with `v0.3.1`).
+- Modify only `vllm-plugin-FL` checkout (`{{plugin_folder}}`, installed editable with `--no-deps`) and relevant
+  FlagOS configs; do not edit installed site-packages vLLM directly.
+- Pin upstream reference checkout to tag `v{{vllm_version}}` — never `git pull` floating master (future unreleased APIs).
+- Idempotent: re-running updates/verifies changes without leaving duplicate registrations.
+- Never kill other users' processes automatically (see `operational-rules.md`).
 
----
+## Track Decision (Do This Before Writing Any Code)
 
-## Project Structure
-
-```
-vllm-plugin-FL/
-  vllm_fl/
-    __init__.py            # register() and register_model() entry points
-    configs/               # HuggingFace config bridges
-      qwen3_5_moe.py       # Example: Qwen3.5 MoE config
-    models/                # Model implementations
-      qwen3_5.py            # Example: Complex MoE + hybrid attention
-      kimi_k25.py           # Example: Wrapper around DeepseekV2
-      qwen3_next.py         # Example: Hybrid attention model
-      minicpmo.py           # Example: Multimodal model
-      fla_ops.py            # Shared linear attention operations
-    ops/                   # Custom operators
-    dispatch/              # Dispatch backends (flaggems, cuda, etc.)
-  setup.py                # Entry points: vllm.platform_plugins, vllm.general_plugins
-```
+1. Check whether `{{ModelClassName}}` or `{{model_type}}` already exists in target upstream vLLM
+   `{{upstream_folder}}/vllm/model_executor/models/` (or `ModelRegistry`).
+2. Check `{{plugin_folder}}/vllm_fl/models/` and `register_model()` — is there already an FL override?
+3. Choose:
+   - **Track A (native model in vLLM):** upstream-first — adapt dispatch / ops / vendor hooks. Do not copy model file.
+   - **Track B (needs FL model override):** minimal subclass in `vllm_fl/models/`, narrow registration.
 
 ---
 
-## Step 1: Baseline Unit Tests
+## Step 1: Baseline Environment and Unit Tests
 
-> **→ Tell user**: `🔍 Step 1: Running baseline unit tests before making any changes...`
-
-Run all unit tests **before modifying any plugin code**:
+Verify installed versions and entry points in target environment:
 
 ```bash
-pytest {{plugin_folder}}/tests/unit_tests/ -v --tb=short
+python3 -c "import vllm, importlib.metadata as m; print('vllm:', m.version('vllm')); print('plugin:', m.version('vllm-plugin-fl'))"
+python3 -c "from importlib.metadata import entry_points; print(list(entry_points(group='vllm.platform_plugins', name='fl')))"
 ```
 
-Record: total passed / failed / skipped / errors, and any **pre-existing failure** names.
-
-- **All pass** → clean baseline; any post-migration failure is a regression
-- **Some fail** → note exact test names to exclude from regression comparison
-
-> **→ Tell user**: Report baseline (count + pre-existing failures if any).
-
----
-
-## Step 2: Prepare Upstream Reference Source
-
-> **→ Tell user**: `🔍 Step 2: Cloning/updating upstream vLLM repository...`
+Run baseline unit tests before editing and record pass/fail/skip counts:
 
 ```bash
-test -d {{upstream_folder}} && cd {{upstream_folder}} && git pull || git clone --depth 1 https://github.com/vllm-project/vllm.git {{upstream_folder}}
+pytest {{plugin_folder}}/tests/unit_tests/ -q --tb=short
 ```
 
-From `{{upstream_folder}}`, find the model files:
-- Search `vllm/model_executor/models/` for `{{model_name_lower}}`
-- Check `vllm/transformers_utils/config.py` for config registration
-- Note class names, import paths, and `model_type`
+Record pre-existing failures to distinguish them from regressions later.
 
-> **→ Tell user**: Report files found, class names, model_type.
+## Step 2: Prepare Exact-Tag Upstream Reference
 
----
+If `{{upstream_folder}}` does not exist, clone the **exact tag**:
 
-## Step 3: Study Existing Plugin Patterns
-
-> **→ Tell user**: `🔍 Step 3: Studying existing plugin patterns...`
-
-| Model | Pattern | Key characteristic |
-|---|---|---|
-| `qwen3_5` | Complex MoE + hybrid attention | Full model file adaptation |
-| `kimi_k25` | Wrapper around DeepseekV2 | Lightweight delegation |
-| `qwen3_next` | Hybrid attention model | Custom attention integration |
-| `minicpmo` | Multimodal model | Vision + language composition |
-
-Learn: config bridge pattern, model registration in `__init__.py`, 0.13.0 adaptation techniques.
-
-> **→ Tell user**: Which existing model is most similar, which pattern you'll follow, and why.
-
----
-
-## Step 4: Add Model Files
-
-> **→ Tell user**: `🔍 Step 4: Creating model files for {{MODEL_DISPLAY_NAME}}...`
-
-### 4.1 Config Bridge (if needed)
-
-If `{{model_type}}` is NOT known to vLLM 0.13.0's transformers, create:
-- File: `{{plugin_folder}}/vllm_fl/configs/{{model_name_lower}}.py`
-- Subclass `transformers.PretrainedConfig`, set `model_type = "{{model_type}}"`
-- Copy constructor parameters from upstream config class
-
-> **→ Tell user**: Whether config bridge is needed and why.
-
-### 4.2 Model File — Copy-then-Patch
-
-**IMPORTANT: Copy-then-patch, NOT read-and-rewrite.**
-
-**A.** Copy upstream file:
 ```bash
-cp {{upstream_folder}}/vllm/model_executor/models/{{model_name_lower}}.py {{plugin_folder}}/vllm_fl/models/{{model_name_lower}}.py
+git clone --depth 1 --branch v{{vllm_version}} https://github.com/vllm-project/vllm.git {{upstream_folder}}
 ```
 
-**B.** Apply patches from `compatibility-patches.md` using the Edit tool.
+If it already exists, verify it is at tag `v{{vllm_version}}` (`git -C {{upstream_folder}} describe --tags`); do not `git pull` master.
 
-**C.** Verify import:
+Locate:
+- `vllm/model_executor/models/` implementation for `{{model_name_lower}}`
+- config class (`transformers` or `vllm/transformers_utils/configs/`)
+- HF `config.json` `model_type` and `architectures`
+
+## Step 3: Native Smoke Run (Establish Where It Breaks)
+
+Run with the FL plugin first to see current behavior:
+
 ```bash
-python3 -c "from vllm_fl.models.{{model_name_lower}} import {{ModelClassName}}; print('OK')"
+export VLLM_PLUGINS=fl
+# Start on a free port (e.g. 8122) via serve.sh, then smoke-test:
+bash {{skill_root}}/scripts/serve.sh {{MODEL_DISPLAY_NAME}} 8122 1 &
+# Or run serve.sh with nohup and a tracked PID so you can stop only this server later.
 ```
-If it fails, fix the specific error and retry. Do NOT rewrite the whole file.
 
-> **→ Tell user**: Single summary after all patches (files created, patches applied, import test result).
+Use a small controlled smoke run (`--max-model-len` or `--enforce-eager` on port 8122 as appropriate
+for platform guide). If it already serves and answers correctly:
+- Record what works; proceed to adaptation-gate tests (Step 8) and operator coverage profiling — do not add unnecessary code.
 
----
+If it fails, classify the failure layer:
+- Platform/attention backend unsupported for model arch → Track A attention/platform config or Track B subclass.
+- Missing or crashing custom/fused op → `vllm_fl/ops/` or FlagGems/FlagGems-vllm integration, or dispatch blacklist as diagnostic.
+- Quantization / MoE / FLA / GDN path → existing `vllm_fl/quantization/`, `vllm_fl/ops/fused_moe/` or vendor patches.
+- Weight loading mismatch on `empty` build → plugin `register_model` weight-loader adapter or vendor-specific subclass.
 
-## Step 5: Register Model
+## Step 4: Implement Minimal Adaptation
 
-> **→ Tell user**: `🔍 Step 5: Registering {{MODEL_DISPLAY_NAME}} in plugin entry point...`
+### Track A — Native Model (Default on vLLM 0.32)
 
-In `{{plugin_folder}}/vllm_fl/__init__.py`, add to `register_model()`:
+Prefer changes at the layer that actually owns the failure:
+- **Operator dispatch policy:** use `vllm_fl/dispatch/config/<platform>.yaml` or dispatch config
+  (`VLLM_FL_FLAGOS_BLACKLIST` to isolate first, then proper config/policy fix). Never ship a broad
+  whitelist that silently disables all FlagGems ops.
+- **Explicit vLLM fused ops:** integrate with FlagGems-vllm `v0.3.0` where applicable (see `docs/flaggems-vllm.md`).
+- **Operator / backend implementation:** add or fix in `vllm_fl/dispatch/backends/...` following existing `Backend` + `register_ops.py` conventions.
+- **Compatibility hooks:** add narrow capability-checked patches under `vllm_fl/patches/` or vendor
+  patch modules (reference pattern: `_patch_custom_ops`, `_patch_flash_attn_import`, `patches/flagtree_target_info.py` in v0.5.0 `__init__.py`).
 
-1. (If config bridge created) Register config:
+### Track B — FL Model Override (Only When Justified)
+
+1. Prefer **subclassing the upstream vLLM class** over copying the whole file:
+
 ```python
-from vllm.transformers_utils.config import _CONFIG_REGISTRY
-from vllm_fl.configs.{{model_name_lower}} import {{ConfigClassName}}
-_CONFIG_REGISTRY["{{model_type}}"] = {{ConfigClassName}}
+from vllm.model_executor.models.<upstream_mod> import <BaseClass>
+
+class {{ModelClassName}}({{BaseClass}}):
+    # Override only the specific methods that need FL adaptation.
+    ...
 ```
 
-2. Register model class:
+2. Save as `{{plugin_folder}}/vllm_fl/models/{{model_name_lower}}.py`.
+3. If config is unknown to target vLLM/Transformers (rare on 0.32 + Transformers 5), create a config bridge in
+   `vllm_fl/configs/` subclassing `PretrainedConfig` with correct `model_type`.
+4. Convert upstream-model-specific relative imports only if you copied code; never leave broken relative imports.
+
+## Step 5: Narrow Registration
+
+Only needed for Track B (or missing config bridge):
+
+In `{{plugin_folder}}/vllm_fl/__init__.py`, inside `register_model()` (matching existing structure):
+
 ```python
 ModelRegistry.register_model(
     "{{ModelClassName}}",
-    "vllm_fl.models.{{model_name_lower}}:{{ModelClassName}}"
+    "vllm_fl.models.{{model_name_lower}}:{{ModelClassName}}",
 )
 ```
 
-Both wrapped in try/except to avoid breaking other models.
+- If the override is **vendor-specific**, register it inside the matching `vendor_name == ...` branch
+  (real v0.5.0 pattern: Ascend-only registration of `DeepseekV4ForCausalLM` and `GlmMoeDsaForCausalLM`).
+- If overriding a native upstream architecture intentionally on all vendors, explain and justify it in PR description.
+- Do **not** wrap `register_model` in blanket `try/except: pass` — invalid registration must fail visibly during tests.
+- Config bridges (only when used) register via the target vLLM version's config registry mechanism — verify
+  symbol exists in `{{vllm_version}}` before using (`_CONFIG_REGISTRY` or newer `register_config` API).
 
-> **→ Tell user**: Registration summary (config + model entries added).
-
----
-
-## Step 6: Post-Migration Code Review
-
-> **→ Tell user**: `🔍 Step 6: Reviewing migrated code for correctness...`
-
-### 6.1 Automated checks
-
-Run the validation script (relative to this skill's root):
+## Step 6: Automated Static Review
 
 ```bash
-python3 {{skill_root}}/scripts/validate_migration.py {{plugin_folder}} {{plugin_folder}}/vllm_fl/models/{{model_name_lower}}.py {{plugin_folder}}/vllm_fl/configs/{{model_name_lower}}.py
+python3 {{skill_root}}/scripts/validate_migration.py \
+  {{plugin_folder}} \
+  {{plugin_folder}}/vllm_fl/models/{{model_name_lower}}.py \
+  --expected-vllm {{vllm_version}}
 ```
 
-Omit the config file argument if no config bridge was created. The script checks:
-- **Imports**: relative imports, missing `vllm_fl.*` modules
-- **API compatibility**: known 0.13.0-missing APIs (`_mark_tower_model`, `MambaStateCopyFunc`, etc.)
-- **Config consistency**: `model_type` defined, `PretrainedConfig` subclass, `__init__` present
-- **Registration**: class names and import paths in `__init__.py` match actual code
-- **Code cleanliness**: bare `except:`, hardcoded external paths
+For Track A without a model file, run syntax check on modified `.py` files and unit tests; pass a changed
+`vllm_fl/models/` file when present. Fix all `ISSUES` (exit code 1); review every `WARNINGS` item.
+`--legacy-013` exists only for maintaining legacy 0.13 branches — never pass it for 2.3.
 
-Exit code 0 = passed, 1 = issues found. **Fix all ISSUES before proceeding.** WARNINGS are informational.
+Manual review checklist:
+- Inherited method signatures match installed vLLM `{{vllm_version}}` (compare with `inspect.signature` on installed vllm class).
+- Merged projection sharding (`MergedColumnParallelLinear` vs `ColumnParallelLinear`) verified when overriding `__init__`.
+- All parent attributes used by inherited `forward` / `_forward_core` initialized if overriding `__init__`.
+- No commented-out dead blocks or hardcoded personal paths.
 
-### 6.2 Manual review (items the script cannot check)
+## Step 7: Unit Regression Tests
 
-- Inherited base class method signatures match 0.13.0 (compare with `/usr/local/lib/python*/dist-packages/vllm/`)
-- Config bridge fields match upstream `config.json` defaults (no missing required fields)
-- No commented-out upstream code left behind (remove or adapt)
-- No references to vLLM > 0.13.0 features beyond the known API list
-- **TP sharding correctness** (see P8): If the model has merged projections (e.g. `in_proj_qkvz`, `in_proj_ba`) where sub-outputs have different dimensions, verify they use `MergedColumnParallelLinear` (NOT `ColumnParallelLinear`). Check: does the parent's `__init__` create `ColumnParallelLinear` for these? If so, the child MUST override `__init__` to use `MergedColumnParallelLinear` with correct `output_sizes`.
-- **Complete `__init__` override** (see P12): If the model overrides `__init__` with `nn.Module.__init__(self)`, verify ALL attributes used by inherited methods (`_forward_core`, etc.) are created with correct constructor args.
-- **Plugin import paths** (see P11): If custom ops are imported, verify the import path matches the parent module's import path (avoid duplicate `CustomOp.register`).
-
-> **→ Tell user**: Report script output + manual review findings. Fix any issues before proceeding.
-
----
-
-## Step 7: Regression Unit Tests
-
-> **→ Tell user**: `🔍 Step 7: Running unit tests to check for regressions...`
+Re-run unit tests and compare with Step 1 baseline:
 
 ```bash
-pytest {{plugin_folder}}/tests/unit_tests/ -v --tb=short
+pytest {{plugin_folder}}/tests/unit_tests/ -q --tb=short
 ```
 
-Compare with Step 1 baseline:
-- **New failures** → regression from our migration → **MUST FIX** before proceeding
-- **Same failures as baseline** → pre-existing, not us → continue
-- **All pass** → clean
+New failures must be fixed before proceeding. Also run `ruff` / pre-commit on changed files if repo hooks require it
+(note: vllm-plugin-FL CLA rejects `Co-Authored-By` in commits — follow plugin `CONTRIBUTING.md`).
 
-> **→ Tell user**: Results + comparison with baseline. Fix and re-run on regressions.
+## Step 8: Functional / Adaptation-Gate Tests
 
----
-
-## Step 8: Functional Tests
-
-> **→ Tell user**: `🔍 Step 8: Running functional tests...`
+Use the plugin's official adaptation gate (`tools/adaptation-gate-cases` — shipped in source checkout):
 
 ```bash
-pytest {{plugin_folder}}/tests/functional_tests/ -v -s --tb=short
+cd {{plugin_folder}}/tools/adaptation-gate-cases
+MODEL_PATH=<MODEL_PATH> PORT=8000 TENSOR_PARALLEL_SIZE=<TP> ./run_serve_eager.sh
 ```
 
-- **Auto-skip** (missing weights / GPU) → expected, warn and continue
-- **Pass** → existing inference not broken
-- **Fail** → warn and continue (may be pre-existing or env-specific), include in final report
-
-> **→ Tell user**: Results with notes on skips/failures.
-
----
-
-## Step 9: Verify — Benchmark
-
-> **→ Tell user**: `🔍 Step 9: Running benchmark...`
-
-**9.0 — Release GPU resources** (see operational-rules.md § GPU Resource Management):
-```bash
-nvidia-smi --query-gpu=memory.used,memory.free,memory.total --format=csv,noheader
-```
-If GPUs are occupied (free < 50% of total), forcefully release:
-```bash
-nvidia-smi --query-compute-apps=pid --format=csv,noheader | xargs -r kill -9
-sleep 5
-```
-
-**9.1 — Run benchmark**:
-```bash
-bash {{skill_root}}/scripts/benchmark.sh {{MODEL_DISPLAY_NAME}}
-```
-
-> **→ Tell user**: Pass/fail + throughput metrics. On failure: analyze, fix, and re-run.
-
----
-
-## Step 10: Verify — Serve + Request
-
-> **→ Tell user**: `🔍 Step 10: Starting serve + request verification...`
-
-**10.0 — Release GPU resources** (same as Step 9.0 — skip if GPUs were already freed in Step 9).
-
-### 10.1 Serve
-```bash
-bash {{skill_root}}/scripts/serve.sh {{MODEL_DISPLAY_NAME}}
-```
-
-### 10.2 Request
-```bash
-bash {{skill_root}}/scripts/request.sh {{MODEL_DISPLAY_NAME}}
-```
-
-> **→ Tell user**: Pass/fail for both. On failure: analyze, fix, retry.
-
----
-
-## Step 11: E2E Correctness Verification
-
-> **→ Tell user**: `🔍 Step 11: Running E2E correctness verification against upstream GT...`
-
-This step compares the local plugin's output token-by-token against an upstream (vanilla) vLLM server to verify migration correctness.
-
-### Prerequisites
-
-- **GT server**: An upstream vLLM instance serving the same model. Can be remote (managed via `e2e_remote_serve.sh`) or any reachable endpoint.
-- **Local server**: Must already be running from Step 10.1 (`serve.sh`).
-- **E2E config**: If no `e2e_config.json` exists yet, copy from template and fill in actual values:
-  ```bash
-  cp {{skill_root}}/scripts/e2e_config.template.json {{skill_root}}/scripts/e2e_config.json
-  ```
-  Use AskUserQuestion to collect: GT machine IP, SSH user, docker container name (if any), conda env (if any).
-- **SSH access** (required for remote GT server management): Passwordless SSH must be configured to the GT machine. Verify with:
-  ```bash
-  ssh -i ~/.ssh/id_ed25519 <GT_USER>@<GT_HOST_IP> hostname
-  ```
-  If this fails, guide the user to set up SSH key: `ssh-copy-id -i ~/.ssh/id_ed25519 <GT_USER>@<GT_HOST_IP>`
-
-### 11.1 (Optional) Start GT server remotely
+From a second terminal (with same environment):
 
 ```bash
-bash {{skill_root}}/scripts/e2e_remote_serve.sh start {{skill_root}}/scripts/e2e_config.json {{MODEL_DISPLAY_NAME}}
+cd {{plugin_folder}}/tools/adaptation-gate-cases
+MODEL_PATH=<MODEL_PATH> PORT=8000 ./run_test.sh
 ```
 
-Skip if GT server is already running. The `e2e_remote_serve.sh` script requires a config file; use `e2e_config.template.json` as base or pass a custom one.
+- Also run graph-mode gate (`run_serve_graph.sh` on port 8001 + `run_test.sh`) **where the platform supports graph mode**.
+- Tsingmicro on 0.32 is eager-only; document scope. Never substitute an eager pass for a required graph-mode gate.
+- Confirm text, multimodal (for VL models), concurrent and mixed requests behave without garbled/empty/repetitive output.
 
-### 11.2 Run E2E evaluation
+## Step 9: Serving Benchmark (Resource-Safe)
 
-All parameters have defaults — no config file needed. CLI args override everything:
+Check accelerator memory usage first (`nvidia-smi` or vendor tool). If free memory is insufficient,
+ask the user or pick free devices via `CUDA_VISIBLE_DEVICES` — never auto-`kill -9`.
+
+Run benchmark script (starts and cleans up its own temporary server on `BENCH_PORT`, default 8123):
 
 ```bash
-python3 {{skill_root}}/scripts/e2e_eval.py --model {{MODEL_DISPLAY_NAME}} --gt-host <GT_IP> --gt-port 8122 --local-port 8122 --mode text
+TP_SIZE=<TP> NUM_PROMPTS=64 MAX_CONCURRENCY=64 bash {{skill_root}}/scripts/benchmark.sh <MODEL_PATH> <TP>
 ```
 
-Optionally load a config file (CLI args still override):
+It runs `vllm bench serve` against random inputs (`INPUT_LEN` default 4096, `OUTPUT_LEN` default 1024) with warmup
+and real weights. Record throughput, TTFT and TPOT, and compare like-for-like with native baseline.
+
+## Step 10: Local FL Serve and Smoke Request
+
+Start local FL server with plugin enabled (`serve.sh` sets `VLLM_PLUGINS=fl` by default):
+
 ```bash
-python3 {{skill_root}}/scripts/e2e_eval.py --config {{skill_root}}/scripts/e2e_config.json --model {{MODEL_DISPLAY_NAME}} --mode text
+nohup bash {{skill_root}}/scripts/serve.sh <MODEL_PATH> 8122 <TP> > /tmp/migrate_local_serve.log 2>&1 &
+echo $! > /tmp/migrate_local_serve.pid
 ```
 
-Key CLI args:
-- `--gt-host` — GT server IP (required, or set in config file)
-- `--gt-port` — GT server port (default: 8122)
-- `--local-port` — local server port (default: 8122, matching `serve.sh`)
-- `--results-dir` — where to save results (default: `scripts/../results/`)
-- `--max-tokens` — max tokens to generate (default: 256)
-- `--token-match-count` — how many tokens to compare (default: 32)
+Wait for `/health` HTTP 200, then:
 
-Prompt modes:
-- `--mode text` — text-only prompts (5 prompts, default)
-- `--mode multimodal` — multimodal prompts (5 prompts, requires VL model)
-- `--mode all` — all 10 prompts
+```bash
+bash {{skill_root}}/scripts/request.sh <MODEL_PATH> 8122
+```
 
-Phase control:
-- `--gt-only` — only collect GT results (useful when GT server is temporary)
-- `--local-only` — only collect local results (GT results already saved)
-- `--compare-only` — only compare previously saved results
+Stop the local server when done (kill only the tracked PID and its process group; ensure no port 8122 process is left).
 
-### 11.4 Interpret results
+## Step 11: Native-vs-FL E2E Token Comparison
 
-The script compares the first N tokens (default 32) between GT and local output. Results are saved to `shared_storage.results_dir`.
+GT (native baseline) and Local (FL plugin) must use **identical** model weights, TP, max model len and greedy decoding:
 
-- **All MATCH** → migration correctness verified
-- **Minor divergence** (e.g. 1-2 tokens differ after token #15) → likely acceptable numerical noise
-- **Early divergence** (within first 5 tokens) → likely a code bug, investigate
+- **Native GT:** `VLLM_PLUGINS=""` (`e2e_config.template.json` sets `VLLM_PLUGINS: ""` and `USE_FLAGGEMS: "0"` for GT).
+- **Local FL:** `VLLM_PLUGINS=fl`, `USE_FLAGGEMS=1` (via `serve.sh`).
 
-> **→ Tell user**: Report E2E results (passed/failed/errors count, any divergence details). On failure: investigate weight loading, TP sharding, or op implementation differences.
+If GT runs on a separate machine, copy `e2e_config.template.json` to `e2e_config.json`, fill `gt_machine` fields,
+preview with `DRY_RUN=1 bash {{skill_root}}/scripts/e2e_remote_serve.sh start e2e_config.json <MODEL>`, then run start
+without `DRY_RUN`. If GT runs locally, start native vLLM with `VLLM_PLUGINS=""` on a separate free port (when memory allows).
 
----
+Run comparison:
+
+```bash
+python3 {{skill_root}}/scripts/e2e_eval.py --config e2e_config.json --model <MODEL_DISPLAY_NAME> --mode text
+# For multimodal models add: --mode all (requires valid image prompts in e2e_test_prompts.json)
+```
+
+Interpretation (record evidence, do not hand-wave):
+- Early token divergence (within first 5 tokens) or large systematic divergence → **FAIL**; investigate weights, TP sharding or operator bug.
+- Late small divergence under greedy decoding → investigate and document which operator differs (use `VLLM_FL_FLAGOS_BLACKLIST`
+  bisection); report match rate and first-divergence position explicitly — accept only with reviewer confirmation.
+- Multimodal E2E is required for VL models and is not covered by text-only runs.
 
 ## Final Report
 
-After ALL steps complete, output:
-
-```
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-📊 Migration Complete: {{MODEL_DISPLAY_NAME}}
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-Files created/modified:
-  - vllm_fl/configs/xxx.py     (config bridge)
-  - vllm_fl/models/xxx.py      (model impl — ~N lines)
-  - vllm_fl/__init__.py         (registration added)
-
-Compatibility fixes applied:
-  1. [brief per-fix description]
-
-Code review results:
-  - [issues found and fixed, or "Clean — no issues"]
-
-Test results:
-  - Unit (baseline):    N passed, M failed, K skipped
-  - Unit (regression):  N passed, M failed, K skipped — regressions: none/list
-  - Functional:         N passed, M failed, K skipped — notes
-
-Verification:
-  - Benchmark:  ✅ / ❌
-  - Serve:      ✅ / ❌
-  - Request:    ✅ / ❌
-  - E2E (text): ✅ / ❌  (N/M prompts matched, first 32 tokens)
-  - E2E (mm):   ✅ / ❌  (N/M prompts matched, first 32 tokens)
-
-Pre-existing issues: [list or "None"]
-Known issues / TODOs: [list or "None"]
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-```
+Present:
+- Target line (`vLLM {{vllm_version}}` + plugin `{{plugin_tag}}`), track chosen (A or B) and why
+- Files created/modified with concise rationale
+- Static validation and unit baseline vs post-change counts
+- Adaptation-gate results (eager and graph scope clearly separated)
+- Benchmark numbers (input/output lengths, concurrency, prompt count) native vs FL
+- E2E token match stats and first-divergence details, plus remaining known gaps

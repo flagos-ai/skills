@@ -14,22 +14,42 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Start local vLLM server for verification (E2E or manual testing)
-# Usage: bash scripts/serve.sh <MODEL_DISPLAY_NAME> [PORT]
+# Start local vLLM server with the FL plugin for verification (E2E or manual testing).
+# Usage: bash serve.sh <MODEL_PATH_OR_NAME> [PORT] [TP_SIZE] [extra vllm serve args...]
+# Environment overrides:
+#   MODELS_DIR (default /models, used only when first arg is a bare name found there)
+#   VLLM_PLUGINS (default: fl — plugin baseline; pass "" for native baseline)
+#   USE_FLAGGEMS (default: 1)
 set -euo pipefail
 
-MODEL="${1:?Usage: serve.sh <MODEL_DISPLAY_NAME> [PORT]}"
+MODEL_ARG="${1:?Usage: serve.sh <MODEL> [PORT] [TP_SIZE] [extra vllm args...]}"
 PORT="${2:-8122}"
+TP_SIZE="${3:-${TP_SIZE:-1}}"
+shift 1
+if [ "$#" -ge 3 ]; then
+    shift 3
+else
+    shift "$#"
+fi
 
-export VLLM_FL_PREFER_ENABLED=false
-export VLLM_USE_DEEP_GEMM=0
+if [ -d "$MODEL_ARG" ]; then
+    MODEL_PATH="$MODEL_ARG"
+elif [ -d "${MODELS_DIR:-/models}/${MODEL_ARG}" ]; then
+    MODEL_PATH="${MODELS_DIR:-/models}/${MODEL_ARG}"
+else
+    MODEL_PATH="$MODEL_ARG"
+fi
 
-CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 vllm serve "/models/${MODEL}" \
-    --host 0.0.0.0 \
-    --port "${PORT}" \
-    --tensor-parallel-size 8 \
-    --gpu-memory-utilization 0.9 \
-    --max-num-seqs 10 \
-    --load-format fastsafetensors \
+# Enable FL plugin and dispatch by default — do NOT disable FL dispatch on the local plugin server.
+export VLLM_PLUGINS="${VLLM_PLUGINS-fl}"
+export VLLM_FL_PREFER_ENABLED="${VLLM_FL_PREFER_ENABLED-true}"
+export USE_FLAGGEMS="${USE_FLAGGEMS-1}"
+export VLLM_USE_DEEP_GEMM="${VLLM_USE_DEEP_GEMM-0}"
+
+exec vllm serve "$MODEL_PATH" \
+    --host "${HOST:-0.0.0.0}" \
+    --port "$PORT" \
+    --tensor-parallel-size "$TP_SIZE" \
+    --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION:-0.9}" \
     --trust-remote-code \
-    --reasoning-parser deepseek_r1
+    "$@"

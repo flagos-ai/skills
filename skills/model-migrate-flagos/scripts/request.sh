@@ -14,13 +14,33 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Step 10.2: Send test request to verify serving
-# Usage: bash scripts/request.sh <MODEL_DISPLAY_NAME> [PORT]
+# Send a test chat request to a running local server.
+# Usage: bash request.sh <MODEL_PATH_OR_NAME_OR_ID> [PORT]
+# Env overrides: PROMPT (default prompt text), MAX_TOKENS (default 256), SERVED_MODEL (override model id)
 set -euo pipefail
 
-MODEL="${1:?Usage: request.sh <MODEL_DISPLAY_NAME> [PORT]}"
-PORT="${2:-8121}"
+MODEL_ARG="${1:?Usage: request.sh <MODEL> [PORT]}"
+PORT="${2:-8122}"
+PROMPT="${PROMPT:-Explain the main advantage of vLLM in one sentence.}"
+MAX_TOKENS="${MAX_TOKENS:-256}"
 
-curl "http://localhost:${PORT}/v1/chat/completions" \
+if [ -n "${SERVED_MODEL:-}" ]; then
+    MODEL_ID="$SERVED_MODEL"
+else
+    MODEL_ID=$(curl -sf "http://127.0.0.1:${PORT}/v1/models" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d['data'][0]['id'])" 2>/dev/null || echo "$MODEL_ARG")
+fi
+
+PAYLOAD=$(python3 -c '
+import json, sys
+print(json.dumps({
+    "model": sys.argv[1],
+    "messages": [{"role": "user", "content": sys.argv[2]}],
+    "max_tokens": int(sys.argv[3]),
+    "temperature": 0.0,
+}))
+' "$MODEL_ID" "$PROMPT" "$MAX_TOKENS")
+
+curl -sSf "http://127.0.0.1:${PORT}/v1/chat/completions" \
     -H "Content-Type: application/json" \
-    -d "{\"model\":\"/models/${MODEL}\",\"messages\":[{\"role\":\"user\",\"content\":\"介绍一下 vLLM 的核心优势\"}],\"max_tokens\":10000}"
+    -d "$PAYLOAD"
+echo

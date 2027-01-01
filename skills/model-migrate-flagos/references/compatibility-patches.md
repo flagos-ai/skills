@@ -14,6 +14,42 @@
  limitations under the License.
  -->
 
+# Compatibility Notes for FlagOS 2.3 (and Archived vLLM 0.13.0 Patches)
+
+## FlagOS 2.3 Compatibility Guidance (vLLM 0.32.0 / 0.24.0)
+
+Use these rules for FlagOS 2.3 instead of applying 0.13.0-era patches:
+
+1. **Native-first:** vLLM 0.32.0 + Transformers 5 model classes/configs are not duplicated in the plugin.
+   Check upstream model support before copying any file.
+2. **Plugin architecture layers in v0.5.0:**
+   - Platform entry: `vllm_fl.platform.PlatformFL` (NVIDIA: `vllm_fl.nvidia_platform.NvidiaPlatformFL`).
+   - Operator dispatch: `VLLM_FL_PREFER` (`flagos` default | `vendor` | `reference`), `VLLM_FL_STRICT`,
+     `VLLM_FL_PER_OP`, `VLLM_FL_FLAGOS_WHITELIST` / `VLLM_FL_FLAGOS_BLACKLIST` (mutually exclusive),
+     `VLLM_FL_FLAGOS_BLACKLIST_APPEND`, `VLLM_FL_OOT_ENABLED`, `VLLM_FL_OOT_BLACKLIST`.
+   - `VLLM_FL_PREFER_ENABLED=false` disables FL dispatch entirely — never use it on the FL side of verification.
+   - Plugin loading: `VLLM_PLUGINS=fl` selects FL plugin; `VLLM_PLUGINS=""` loads no plugins (native baseline);
+     unset `VLLM_PLUGINS` loads all installed plugins.
+3. **Vendor compatibility hooks:** in v0.5.0 these live in `vllm_fl/patches/` and
+   `vllm_fl/dispatch/backends/vendor/<vendor>/` (e.g. MetaX shims in `dispatch/backends/vendor/metax/shims.py`,
+   MUSA allocator patch in `dispatch/backends/vendor/musa/patch.py`, Kunlunxin FLA alias patch, Hygon patch).
+   Prefer extending those capability-checked hooks over monkeypatching model classes globally.
+4. **Native extensions:** `vllm_fl._C` is optional (`VLLM_VENDOR=cuda` build); plugin falls back to
+   `vllm_fl.ops._C_ops_registry` schema registration on `empty` builds. On NVIDIA, preserve official vLLM CUDA `.so`.
+5. **Re-deriving diffs for 0.24 secondary line:** compare target upstream tag `v0.24.0` against installed vLLM
+   `0.24.0` symbols with `inspect` / AST — do not assume APIs missing in 0.13.0 are still missing in 0.24 or 0.32.
+
+---
+
+## ARCHIVE WARNING — Legacy vLLM 0.13.0 Patch Catalog Below
+
+> **Do not apply the P1–P13 catalog below to FlagOS 2.3 (vLLM 0.32.0 or 0.24.0).**
+> It was written specifically for vLLM `0.13.0` and is retained for historical maintenance of
+> legacy 0.13 branches only. Applying rules like "remove `_mark_tower_model`" or rewriting
+> imports for 0.13 onto vLLM 0.32 will break working code.
+
+---
+
 # vLLM 0.13.0 Compatibility Patches
 
 Apply these patches after copying upstream model files into the plugin. Not all patches apply to every model — apply only those relevant to the specific model being migrated.

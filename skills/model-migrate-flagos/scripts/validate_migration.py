@@ -14,29 +14,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Post-migration code review — deterministic checks for Step 6.
+
+"""Deterministic post-migration checks for vllm-plugin-FL on FlagOS 2.3.
 
 Usage:
-    python3 scripts/validate_migration.py <plugin_folder> <model_file> [config_file] [init_file]
+    python3 validate_migration.py <plugin_folder> <model_file> [config_file] [init_file]
+        [--expected-vllm 0.32.0] [--legacy-013]
 
-Arguments:
-    plugin_folder   Path to vllm-plugin-FL root
-    model_file      Path to the migrated model .py file
-    config_file     (optional) Path to the config bridge .py file
-    init_file       (optional) Path to __init__.py, default: <plugin_folder>/vllm_fl/__init__.py
+Positional arguments are backward compatible. Checks syntax, local relative
+imports, vllm_fl module references, model registration across vllm_fl sources,
+and config bridge basics. Does not flag modern vLLM APIs as "0.13.0-missing"
+unless --legacy-0.13 is explicitly passed.
 
-Exit code 0 = all checks passed, 1 = issues found (details printed).
+Exit codes: 0 = no issues, 1 = issues found, 2 = usage error.
 """
 
+import argparse
 import ast
 import importlib.util
-import os
-import re
 import sys
 from pathlib import Path
 
-# --- Known APIs missing from vLLM 0.13.0 ---
-KNOWN_MISSING_APIS = [
+LEGACY_013_MISSING_APIS = [
     "_mark_tower_model",
     "_mark_language_model",
     "MambaStateCopyFunc",
@@ -44,204 +43,159 @@ KNOWN_MISSING_APIS = [
     "get_mamba_state_copy_func",
 ]
 
-issues = []
-warnings = []
 
-
-def issue(category, msg):
-    issues.append(f"[{category}] {msg}")
-
-
-def warn(category, msg):
-    warnings.append(f"[{category}] {msg}")
-
-
-# ── 6.1 Import Verification ─────────────────────────────────────────────────
-
-def check_imports(filepath):
-    """Check for relative imports, unused imports, and missing vllm_fl imports."""
-    with open(filepath) as f:
-        source = f.read()
-
+def check_syntax(filepath):
     try:
-        tree = ast.parse(source, filename=filepath)
+        return ast.parse(Path(filepath).read_text(encoding="utf-8"), filename=str(filepath)), []
     except SyntaxError as e:
-        issue("IMPORT", f"SyntaxError in {filepath}: {e}")
-        return
+        return None, [f"[SYNTAX] {filepath}:{e.lineno}: {e.msg}"]
 
+
+def check_imports(tree, filepath, warnings):
+    issues = []
+    base_dir = Path(filepath).resolve().parent
     for node in ast.walk(tree):
-        # Relative imports (level > 0)
         if isinstance(node, ast.ImportFrom) and node.level and node.level > 0:
-            module = node.module or ""
-            names = ", ".join(a.name for a in node.names)
-            issue("IMPORT", f"Relative import at line {node.lineno}: from .{module} import {names}")
-
-        # Check vllm_fl imports resolve
-        if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("vllm_fl."):
+            if node.module:
+                mod_path = base_dir / node.module.replace(".", "/")
+                found = (mod_path.with_suffix(".py")).is_file() or (mod_path / "__init__.py").is_file()
+                if not found:
+                    # Non-__init__ relative imports from other modules in vllm_fl
+                    issues.append(
+                        f"[IMPORT] Unresolved relative module '{node.module}' at {filepath}:{node.lineno} "
+                        f"(expected {mod_path})"
+                    )
+            else:
+                for alias in node.names:
+                    mod_path = base_dir / alias.name
+                    if not (mod_path.with_suffix(".py").is_file() or (mod_path / "__init__.py").is_file()):
+                        warnings.append(
+                            f"[IMPORT] Relative 'from . import {alias.name}' at line {node.lineno} has no local module "
+                            "(verify it refers to a package symbol or attribute)"
+                        )
+        elif isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("vllm_fl."):
             try:
                 spec = importlib.util.find_spec(node.module)
                 if spec is None:
-                    issue("IMPORT", f"Module not found: {node.module} (line {node.lineno})")
-            except (ModuleNotFoundError, ValueError):
-                issue("IMPORT", f"Module not found: {node.module} (line {node.lineno})")
+                    issues.append(f"[IMPORT] Module not found: {node.module} (line {node.lineno})")
+            except Exception as e:
+                warnings.append(f"[IMPORT] Could not resolve spec for {node.module}: {e}")
+    return issues
 
 
-# ── 6.2 API Compatibility ────────────────────────────────────────────────────
-
-def check_api_compatibility(filepath):
-    """Search for known APIs missing from vLLM 0.13.0."""
-    with open(filepath) as f:
-        lines = f.readlines()
-
-    for i, line in enumerate(lines, 1):
-        for api in KNOWN_MISSING_APIS:
-            if api in line and not line.lstrip().startswith("#"):
-                issue("API", f"0.13.0-missing API '{api}' at line {i}: {line.rstrip()}")
-
-
-# ── 6.3 Class & Config Consistency ───────────────────────────────────────────
-
-def check_config_consistency(config_file, model_file):
-    """Basic check: config bridge defines model_type and constructor."""
-    if not config_file:
-        return
-
-    with open(config_file) as f:
-        config_src = f.read()
-
-    # Check model_type is set
-    if "model_type" not in config_src:
-        issue("CONFIG", f"No 'model_type' defined in {config_file}")
-
-    # Check it's a PretrainedConfig subclass
-    if "PretrainedConfig" not in config_src:
-        issue("CONFIG", f"Config does not subclass PretrainedConfig in {config_file}")
-
-    # Check __init__ exists
-    if "def __init__" not in config_src:
-        warn("CONFIG", f"No __init__ method in config bridge {config_file}")
+def check_config(config_file):
+    issues = []
+    tree, errs = check_syntax(config_file)
+    issues.extend(errs)
+    if tree is not None:
+        text = Path(config_file).read_text(encoding="utf-8")
+        if "model_type" not in text:
+            issues.append(f"[CONFIG] No 'model_type' defined in {config_file}")
+        if "PretrainedConfig" not in text:
+            issues.append(f"[CONFIG] Config does not subclass PretrainedConfig in {config_file}")
+    return issues
 
 
-# ── 6.4 Registration Correctness ─────────────────────────────────────────────
+def check_registration(plugin_root, model_file, model_tree):
+    issues = []
+    warnings = []
+    defined_classes = [n.name for n in model_tree.body if isinstance(n, ast.ClassDef)]
+    model_stem = Path(model_file).stem
 
-def check_registration(init_file, model_file, config_file):
-    """Verify __init__.py registration matches actual class names."""
-    with open(init_file) as f:
-        init_src = f.read()
+    all_src = []
+    model_abs = Path(model_file).resolve()
+    for py in (plugin_root / "vllm_fl").rglob("*.py"):
+        if py.resolve() == model_abs:
+            continue
+        try:
+            all_src.append(py.read_text(encoding="utf-8"))
+        except OSError:
+            continue
+    joined = "\n".join(all_src)
 
-    # Extract class names from model file
-    with open(model_file) as f:
-        model_src = f.read()
+    referenced_classes = [c for c in defined_classes if c in joined]
+    if defined_classes and not referenced_classes and model_stem not in joined:
+        issues.append(
+            f"[REGISTER] Model module '{model_stem}' / classes {defined_classes} are not referenced anywhere "
+            "under vllm_fl/ — add ModelRegistry.register_model(...) in register_model() (or vendor module)"
+        )
+    for c in referenced_classes:
+        if f"vllm_fl.models.{model_stem}:{c}" not in joined and model_stem not in joined:
+            warnings.append(f"[REGISTER] Class '{c}' mentioned, but path vllm_fl.models.{model_stem}:{c} not found — verify import path")
+    return issues, warnings
 
-    model_classes = set()
-    try:
-        tree = ast.parse(model_src, filename=model_file)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ClassDef):
-                model_classes.add(node.name)
-    except SyntaxError:
-        pass  # Already caught in check_imports
-
-    # Find ModelRegistry.register_model calls in init
-    model_basename = Path(model_file).stem
-    reg_pattern = r'register_model\(\s*"(\w+)"'
-    for m in re.finditer(reg_pattern, init_src):
-        class_name = m.group(1)
-        if model_classes and class_name not in model_classes:
-            issue("REGISTER", f"Registered class '{class_name}' not found in {model_file}. Available: {model_classes}")
-
-    # Check import path in registration string
-    path_pattern = rf'"vllm_fl\.models\.{re.escape(model_basename)}:(\w+)"'
-    for m in re.finditer(path_pattern, init_src):
-        class_name = m.group(1)
-        if model_classes and class_name not in model_classes:
-            issue("REGISTER", f"Import path references '{class_name}' but not found in {model_file}")
-
-    # If config file provided, check _CONFIG_REGISTRY
-    if config_file:
-        config_basename = Path(config_file).stem
-        if config_basename not in init_src and f"vllm_fl.configs.{config_basename}" not in init_src:
-            warn("REGISTER", f"Config bridge {config_basename} may not be registered in {init_file}")
-
-
-# ── 6.5 Code Cleanliness ─────────────────────────────────────────────────────
 
 def check_cleanliness(filepath):
-    """Check for code smells in migrated file."""
-    with open(filepath) as f:
-        lines = f.readlines()
-
-    for i, line in enumerate(lines, 1):
+    warnings = []
+    for i, line in enumerate(Path(filepath).read_text(encoding="utf-8").splitlines(), 1):
         stripped = line.strip()
-
-        # Empty except blocks
         if stripped == "except:":
-            warn("CLEAN", f"Bare 'except:' at line {i} — consider catching specific exceptions")
+            warnings.append(f"[CLEAN] Bare 'except:' at {filepath}:{i} — catch specific exceptions")
+    return warnings
 
-        # Hardcoded paths outside plugin
-        for bad_path in ["/usr/local/lib", "/models/"]:
-            if bad_path in line and not stripped.startswith("#"):
-                warn("CLEAN", f"Hardcoded path '{bad_path}' at line {i}")
-
-
-# ── Main ─────────────────────────────────────────────────────────────────────
 
 def main():
-    if len(sys.argv) < 3:
-        print(__doc__)
-        sys.exit(2)
+    parser = argparse.ArgumentParser(description="Validate FL model migration")
+    parser.add_argument("plugin_folder")
+    parser.add_argument("model_file")
+    parser.add_argument("config_file", nargs="?", default=None)
+    parser.add_argument("init_file", nargs="?", default=None)
+    parser.add_argument("--expected-vllm", default=None, help="Target vLLM base version (default: installed version)")
+    parser.add_argument("--legacy-013", action="store_true", help="Enable legacy vLLM 0.13.0 missing-API lint rules")
+    args = parser.parse_args()
 
-    plugin_folder = sys.argv[1]
-    model_file = sys.argv[2]
-    config_file = sys.argv[3] if len(sys.argv) > 3 else None
-    init_file = sys.argv[4] if len(sys.argv) > 4 else os.path.join(plugin_folder, "vllm_fl", "__init__.py")
+    plugin_root = Path(args.plugin_folder).resolve()
+    model_file = Path(args.model_file).resolve()
+    if not (plugin_root / "vllm_fl").is_dir():
+        print(f"[FILE] Not a vllm-plugin-FL checkout: {plugin_root}")
+        return 2
+    if not model_file.is_file():
+        print(f"[FILE] Model file not found: {model_file}")
+        return 1
 
-    # Add plugin to sys.path for import checks
-    if plugin_folder not in sys.path:
-        sys.path.insert(0, plugin_folder)
+    expected_vllm = args.expected_vllm
+    if not expected_vllm:
+        try:
+            from importlib.metadata import version
+            expected_vllm = version("vllm").split("+")[0]
+        except Exception:
+            expected_vllm = "unknown"
 
-    files_to_check = [model_file]
-    if config_file:
-        files_to_check.append(config_file)
+    issues = []
+    warnings = []
+    print(f"Validating migration against plugin={plugin_root}, target vLLM={expected_vllm}")
 
-    print(f"Validating migration: {', '.join(files_to_check)}")
-    print(f"Against init: {init_file}")
-    print()
+    tree, errs = check_syntax(model_file)
+    issues.extend(errs)
+    if tree is not None:
+        issues.extend(check_imports(tree, model_file, warnings))
+        r_issues, r_warnings = check_registration(plugin_root, model_file, tree)
+        issues.extend(r_issues)
+        warnings.extend(r_warnings)
 
-    for f in files_to_check:
-        if not os.path.exists(f):
-            issue("FILE", f"File not found: {f}")
-            continue
-        check_imports(f)
-        check_api_compatibility(f)
-        check_cleanliness(f)
+    if args.config_file and Path(args.config_file).is_file():
+        issues.extend(check_config(args.config_file))
 
-    if config_file and os.path.exists(config_file):
-        check_config_consistency(config_file, model_file)
+    warnings.extend(check_cleanliness(model_file))
 
-    if os.path.exists(init_file):
-        check_registration(init_file, model_file, config_file)
-    else:
-        issue("FILE", f"Init file not found: {init_file}")
+    if args.legacy_013:
+        for line_no, line in enumerate(model_file.read_text(encoding="utf-8").splitlines(), 1):
+            for api in LEGACY_013_MISSING_APIS:
+                if api in line and not line.lstrip().startswith("#"):
+                    issues.append(f"[API] Legacy 0.13.0-missing API '{api}' at line {line_no}")
 
-    # Report
     if issues:
         print(f"ISSUES ({len(issues)}):")
         for i in issues:
             print(f"  {i}")
-        print()
-
     if warnings:
         print(f"WARNINGS ({len(warnings)}):")
         for w in warnings:
             print(f"  {w}")
-        print()
-
-    if not issues and not warnings:
-        print("ALL CHECKS PASSED")
-
-    sys.exit(1 if issues else 0)
+    if not issues:
+        print("ALL CHECKS PASSED (no blocking issues)")
+    return 1 if issues else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

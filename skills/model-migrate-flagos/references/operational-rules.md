@@ -14,198 +14,61 @@
  limitations under the License.
  -->
 
-# Operational Rules
 
-Rules that apply throughout the entire migration process.
+# Operational Rules (FlagOS 2.3 Model Enablement)
 
-## Communication Protocol
+## Communication and Progress
 
-Actively communicate at every step boundary. Silent execution is unacceptable.
+1. Present a concise numbered plan before modifying code and report at each step boundary.
+2. Ask the user (`AskUserQuestion`) before ambiguous choices: target vLLM line (`0.32.0` vs `0.24.0`),
+   choosing Track B model override over Track A, downloading large weights, or stopping existing processes.
+3. Report failures with exact command, exit code, relevant log lines and next hypothesis — never silently skip a failed verification step and claim success.
 
-**Status line patterns:**
-- Starting: `🔍 Step N: <what>...`
-- Finding: `📋 Found: <what>`
-- Decision: `✅ Decision: <what and why>`
-- Issue: `⚠️ Issue: <problem>` → `🔧 Fix: <action>`
-- Complete: `✅ Step N complete: <summary>`
+## Environment Isolation and Package Safety
 
-**What to report** (concise, at step boundaries only):
-1. Model identity — resolved placeholder values (once)
-2. File operations — files created/modified
-3. Patch summary — list of patches applied (batch)
-4. Verification results — pass/fail with key output
-5. Issues — only blocking problems or decisions needing user input
+1. **Protect vendor torch and vLLM builds:** install `vllm-plugin-FL` editable with `--no-deps`:
+   `VLLM_VENDOR= python3 -m pip install --no-build-isolation --no-deps -e .` (use `VLLM_VENDOR=cuda` only when the platform guide requires `vllm_fl._C`).
+2. Never `pip install` unpinned `vllm` into a container with an already validated target vLLM `{{vllm_version}}` build.
+3. Do not modify `/usr/local/lib` or `/models/` contents directly; keep source work in `{{plugin_folder}}` and `{{upstream_folder}}`.
+4. Use `--no-deps` on FlagGems / FlagTree installs unless vendor guide explicitly specifies otherwise.
 
-Use AskUserQuestion for ambiguity or choices (e.g. HuggingFace repo, inheritance strategy).
+## Debugging Priority: Target-Tag First
 
-## TaskList Integration
+When runtime or precision errors occur:
+1. Inspect the **installed target vLLM** (`python3 -c "import vllm; print(vllm.__version__, vllm.__file__)"`) and the exact tag `v{{vllm_version}}` source in `{{upstream_folder}}` — not master, not memory, not 0.13 notes.
+2. Compare native (`VLLM_PLUGINS=""`, `USE_FLAGGEMS=0`) vs FL (`VLLM_PLUGINS=fl`, `USE_FLAGGEMS=1`) under identical arguments, model revision and hardware topology.
+3. Isolate the subsystem using plugin controls before rewriting code:
+   - `VLLM_FL_PREFER=vendor` or `reference` to compare backend choices
+   - `VLLM_FL_FLAGOS_BLACKLIST` (additive env `VLLM_FL_FLAGOS_BLACKLIST_APPEND` exists) to bisect operators
+   - `USE_FLAGGEMS=0` to isolate ATen operator replacement vs FL fused/dispatch logic
+   - `tools/operator_profile` to capture operators and shapes exercised during model execution
+4. Do not duplicate models that vLLM 0.32 + Transformers 5 already implement natively — check v0.5.0 `register_model()` and `vllm_fl/models/` first.
 
-The TaskList is both a progress indicator AND the recovery mechanism after API interruptions.
+## GPU and Process Resource Management (Hard Safety Rules)
 
-### On first invocation — create all tasks upfront
+**NEVER run automatic kill commands on unknown or shared GPU processes** (no `nvidia-smi ... | xargs -r kill -9`, no broad `pkill -f vllm`).
 
-After parsing the model name, create ALL tasks at once. Each description MUST include concrete model context for cold-start recovery:
+Protocol:
+1. Inspect device occupancy using the vendor tool:
+   - NVIDIA: `nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv` and `nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv`
+   - Other vendors: `npu-smi info`, `mthreads-gmi`, `ixsmi`, `hy-smi`, etc.
+2. If free memory is insufficient:
+   - Choose unoccupied devices via `CUDA_VISIBLE_DEVICES` (or vendor equivalent) and a free port, **or**
+   - Ask the user explicitly which processes may be stopped, listing PID, command and memory. Only stop what the user confirms.
+3. For servers started by this skill:
+   - Record PID in a file (e.g. `echo $! > /tmp/migrate_server.pid`) or use the tracked PID in `benchmark.sh` / `e2e_remote_serve.sh`.
+   - Stop only that PID (and its child process group after confirming it is ours); never `pkill -f python` or `pkill -f vllm` broadly.
+4. Respect timeouts — kill hung *owned* server processes via their tracked PID group after timeout and preserve logs for diagnosis.
 
-```
-Task 1:  Baseline unit tests
-Task 2:  Clone/update upstream vLLM
-Task 3:  Investigate model & resolve placeholders
-Task 4:  Study existing plugin patterns
-Task 5:  Create config bridge
-Task 6:  Create model file (copy-then-patch)
-Task 7:  Register model in __init__.py
-Task 8:  Post-migration code review
-Task 9:  Regression unit tests
-Task 10: Functional tests
-Task 11: Benchmark verification
-Task 12: Serve + request verification
-Task 13: E2E correctness verification (text + multimodal vs upstream GT)
-```
+## Code Quality and PR Hygiene
 
-Once placeholders are resolved, UPDATE task descriptions with concrete values.
+- Keep changes minimal and scoped to the model/feature; no unrelated reformatting.
+- Follow plugin `pyproject.toml` Python requirement (`>=3.10,<3.14`) and repo ruff/pre-commit config.
+- Follow vllm-plugin-FL `CONTRIBUTING.md` for commit messages and CLA rules (no `Co-Authored-By` trailers where prohibited).
+- Keep unit tests deterministic; skip explicitly with reason when weights or GPU topology are unavailable.
 
-### Auto-resume protocol
+## Filesystem Access Scope
 
-**ALWAYS** start every turn with `TaskList`. Then:
-- `in_progress` tasks exist → continue immediately (do NOT ask user)
-- All `pending`, none `in_progress` → fresh start from first pending
-- All `completed` → output final report
-- User says "continue"/"继续" → resume from first non-completed task
-
-**NEVER ask whether to continue.** After an interruption, just read tasks and keep going.
-
-### Task state discipline
-
-- Mark `in_progress` BEFORE starting work
-- Mark `completed` ONLY after fully done and verified
-- Keep `in_progress` on failure; fix the issue first
-- Task descriptions = single source of truth (enough detail for cold-start)
-
-### Work-until-done principle
-
-Keep working until ALL tasks are completed. Do not stop after one step and wait. Make maximum progress each turn.
-
-### Common failure modes (lessons learned)
-
-1. **Stopping at blocking steps instead of working through them.** If a step requires waiting (e.g. compilation, server startup), use background tasks and continue with independent work. Never leave a session with incomplete tasks when you could have continued.
-2. **Getting stuck in monkey-patching rabbit holes.** When a compatibility issue arises (e.g. tokenizer class not found), try the simplest fix first: `.pth` file, wrapper script, or config override. Don't spend multiple rounds on increasingly complex import hook approaches.
-3. **Accidentally overwriting vLLM.** Running `pip install -e .` for the plugin can pull vLLM as a dependency. Always use `--no-deps` to prevent this. If it happens, restore with `MAX_JOBS=96 pip install --no-build-isolation -v -e <vllm_source>`.
-4. **Not running E2E to completion.** The migration is NOT done until E2E correctness verification passes. Benchmark/serve smoke tests are intermediate checkpoints, not the finish line.
-
-## Bash Command Rules
-
-Prevents permission prompts during migration:
-
-1. **Single-line commands only** — no backslash `\` continuation. Chain with `&&` or use separate calls.
-2. **No process substitution** — no `<()` or `>()`. Use pipes or temp files.
-3. **No quoted flag values** — write `--load-format dummy` not `--load-format "dummy"`.
-4. **Use Edit tool for file modifications** — never `sed -i`.
-5. **Simple command prefixes** — start with `ls`, `cp`, `grep`, `python3`, `git`, `vllm`. Avoid `then`, `else`, `{`, `(`.
-6. **Complex scripts** — write to temp `.sh`/`.py` file, then execute in separate call.
-
-## GPU Resource Management
-
-Before running benchmark (Step 9) or serve (Step 10), **always check GPU availability first**. If GPUs are occupied by other processes, **forcefully release them** — do NOT skip or mark as "skipped due to resource constraints".
-
-### Protocol
-
-1. Check GPU status:
-```bash
-nvidia-smi --query-gpu=memory.used,memory.free,memory.total --format=csv,noheader
-```
-
-2. If free memory per GPU is insufficient (< 50% of total), kill the occupying processes:
-```bash
-nvidia-smi --query-compute-apps=pid --format=csv,noheader | xargs -r kill -9
-```
-
-3. Wait briefly for memory to be released:
-```bash
-sleep 5
-```
-
-4. Verify GPUs are freed, then proceed with benchmark/serve.
-
-**NEVER skip benchmark or serve due to GPU memory.** Always free GPUs and complete all verification steps.
-
-## Serve / Benchmark Command Defaults
-
-When launching `vllm serve` or `vllm bench`, **always** include these flags unless there is a specific reason not to:
-
-1. **`--load-format fastsafetensors`** — enables parallel shard loading via GDS/io_uring, cutting weight load time from ~11 min to ~2 min for large models. This is the standard on this cluster.
-2. **`VLLM_USE_DEEP_GEMM=0`** — `deep_gemm` is not installed in this environment. Without this env var, FP8 MLA models will crash at inference time with `RuntimeError: DeepGEMM backend is not available`.
-
-Example:
-```bash
-VLLM_USE_DEEP_GEMM=0 vllm serve /models/<MODEL> --tensor-parallel-size 8 --trust-remote-code --port 8000 --max-model-len 4096 --load-format fastsafetensors
-```
-
-## Debugging Priority: Upstream-First
-
-When inference errors, crashes, or unexpected behavior occur during or after migration, **always check vLLM upstream code first** before attempting local fixes.
-
-### Protocol
-
-1. **Compare upstream vs local**: diff the upstream model file (`{{upstream_folder}}/vllm/model_executor/models/`) against the plugin model file to identify any adaptation errors introduced during migration.
-2. **Compare upstream vs 0.13.0 environment**: diff the upstream vLLM framework code (attention backends, config, utils, etc.) against the installed 0.13.0 version (`/mine/vllm/` or `/usr/local/lib/python*/dist-packages/vllm/`) to find API or behavior differences that the model code depends on.
-3. **Root-cause from the diff**: most runtime errors fall into one of:
-   - Migration patch introduced a bug (wrong import path, missing attribute, signature mismatch)
-   - Upstream model code relies on a newer vLLM API not present in 0.13.0 (needs compatibility patch)
-   - Environment difference (CUDA version, deep_gemm version, library availability)
-4. **Only after upstream comparison** should you attempt speculative fixes, monkey-patches, or workarounds.
-
-### Why
-
-The plugin's model code is a direct copy-then-patch of upstream. When something breaks, the diff between upstream and our adaptation is the fastest path to root cause. Guessing or adding blind patches without comparing wastes time and often introduces new issues.
-
-### CUDA Error Localization
-
-When a serve or inference step crashes with a CUDA error (e.g. `CUDA error: an illegal memory access`, `CUDA error: misaligned address`, `RuntimeError: CUDA error`), the default stack trace is **misleading** because CUDA kernels execute asynchronously — the error is reported at a later CUDA synchronization point, not at the line that actually triggered it.
-
-**Use `CUDA_LAUNCH_BLOCKING=1`** to force synchronous CUDA execution, which makes the error appear at the exact offending line:
-
-```bash
-CUDA_LAUNCH_BLOCKING=1 VLLM_USE_DEEP_GEMM=0 vllm serve /models/<MODEL> --tensor-parallel-size 8 --trust-remote-code --port 8122 --max-model-len 4096 --load-format fastsafetensors
-```
-
-**When to use:**
-- Server starts but crashes on first inference request
-- Inference returns CUDA errors with unhelpful tracebacks
-- Suspected operator-level bugs (custom kernels, attention backends, quantization ops)
-
-**When NOT to use:**
-- Normal development/testing — it significantly slows down execution
-- Import errors or config parsing errors — these are CPU-side, not CUDA-related
-
-Once the exact failing line is identified, cross-reference with the upstream-first protocol above to determine whether it's a migration patch issue or an API compatibility gap.
-
-## Resilience
-
-### Network retry
-
-For network-dependent commands (git clone/pull, curl, pip, wget), on failure retry up to 2 more times with 5s sleep between attempts:
-
-```bash
-git clone --depth 1 https://github.com/vllm-project/vllm.git /tmp/vllm-upstream-ref
-```
-
-If the command fails, run `sleep 5` then retry the same command. Repeat once more if still failing (3 attempts total). If all 3 fail, report the error to the user.
-
-### Auto-resume after interruption
-
-If TaskList shows some tasks `completed` and some not → previous session was interrupted. Do NOT start over. Find first non-completed task, read its description, continue from there. NEVER re-do completed tasks.
-
-## Permission Assumptions
-
-- Full **read/write/execute** for vllm-plugin-FL project directory
-- Full **read** for `/usr/local/lib/` (vLLM 0.13.0 source), `/tmp/` (upstream clone), `/models/` (HF checkpoints)
-- No `sudo`/`chmod` needed
-- All fixes stay **inside the plugin directory**
-
-## vLLM Version Protection
-
-**NEVER** modify the installed vLLM version or its source code unless explicitly debugging a vLLM bug. Specifically:
-
-1. **Do not change vLLM code** — the plugin depends on vLLM v0.13.0 as-is. All customisation goes into the plugin.
-2. **Do not reinstall/upgrade vLLM** — running `pip install -e .` for the plugin may pull vLLM as a dependency and overwrite the compiled version. Always use `pip install --no-build-isolation --no-deps -e .` for the plugin to avoid this.
-3. **If vLLM gets accidentally overwritten** (e.g. C extensions fail with `libcudart` errors), restore it with `MAX_JOBS=96 pip install --no-build-isolation -v -e <vllm_source_dir>` — do NOT modify vLLM source to work around the issue.
+- Full read: plugin checkout `{{plugin_folder}}`, upstream checkout `{{upstream_folder}}`, model weights dir (read-only).
+- Write: `{{plugin_folder}}` source files and `results/` / temp log files under `/tmp` or user-specified output directory.
+- Never write into system site-packages or overwrite model checkpoints.

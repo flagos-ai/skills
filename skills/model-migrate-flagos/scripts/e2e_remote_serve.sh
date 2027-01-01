@@ -14,128 +14,138 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# E2E: Manage upstream vLLM server on GT machine via SSH -> docker exec -> conda run
+# Manage native upstream vLLM GT server on a remote machine via SSH.
+# GT baseline runs with VLLM_PLUGINS="" (from config env_vars) to isolate native vLLM.
 # Usage:
-#   bash e2e_remote_serve.sh start <config.json> <MODEL_DISPLAY_NAME>
-#   bash e2e_remote_serve.sh stop  <config.json>
+#   bash e2e_remote_serve.sh start  <config.json> <MODEL_NAME_OR_PATH>
+#   bash e2e_remote_serve.sh stop   <config.json>
 #   bash e2e_remote_serve.sh status <config.json>
+#   bash e2e_remote_serve.sh logs   <config.json>
+# Set DRY_RUN=1 to print remote commands without executing SSH (for review/testing).
 set -euo pipefail
 
-ACTION="${1:?Usage: e2e_remote_serve.sh <start|stop|status> <config.json> [MODEL_DISPLAY_NAME]}"
-CONFIG="${2:?Usage: e2e_remote_serve.sh <start|stop|status> <config.json> [MODEL_DISPLAY_NAME]}"
+ACTION="${1:?Usage: e2e_remote_serve.sh <start|stop|status|logs> <config.json> [MODEL]}"
+CONFIG="${2:?Usage: e2e_remote_serve.sh <start|stop|status|logs> <config.json> [MODEL]}"
 
-# Parse config with python (no jq dependency)
-eval "$(python3 -c "
+eval "$(python3 - "$CONFIG" <<'PYEOF'
 import json
-cfg = json.load(open('$CONFIG'))
-gt = cfg['gt_machine']
-ss = cfg['shared_storage']
-env_vars = gt.get('env_vars', {})
-env_str = ' '.join(f'{k}={v}' for k, v in env_vars.items())
-print(f'GT_HOST={gt[\"host\"]}')
-print(f'GT_USER={gt.get(\"ssh_user\", \"root\")}')
-print(f'GT_SSH_PORT={gt.get(\"ssh_port\", 22)}')
-print(f'GT_SSH_KEY={gt.get(\"ssh_key\", \"~/.ssh/id_ed25519\")}')
-print(f'GT_CONTAINER={gt.get(\"docker_container\", \"\")}')
-print(f'GT_CONDA_ENV={gt.get(\"conda_env\", \"\")}')
-print(f'GT_VLLM_PORT={gt.get(\"vllm_port\", 8122)}')
-print(f'GT_GPU_IDS={gt.get(\"gpu_ids\", \"0,1,2,3,4,5,6,7\")}')
-print(f'GT_TP={gt.get(\"tensor_parallel_size\", 8)}')
-print(f'GT_EXTRA_ARGS=\"{gt.get(\"extra_serve_args\", \"--trust-remote-code\")}\"')
-print(f'MODELS_DIR={ss.get(\"models_dir\", \"/models\")}')
-print(f'GT_ENV_VARS=\"{env_str}\"')
-")"
+import shlex
+import sys
 
-SSH_CMD="ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 -p ${GT_SSH_PORT} -i ${GT_SSH_KEY} ${GT_USER}@${GT_HOST}"
+cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+gt = cfg["gt_machine"]
+ss = cfg["shared_storage"]
+env_vars = gt.get("env_vars", {})
+# Use shlex.quote on each KEY=VALUE token so empty values (VLLM_PLUGINS='') stay intact.
+env_str = " ".join(shlex.quote(f"{k}={v}") for k, v in env_vars.items())
+fields = {
+    "GT_HOST": gt["host"],
+    "GT_USER": gt.get("ssh_user", "root"),
+    "GT_SSH_PORT": str(gt.get("ssh_port", 22)),
+    "GT_SSH_KEY": gt.get("ssh_key", "~/.ssh/id_ed25519"),
+    "GT_CONTAINER": gt.get("docker_container", ""),
+    "GT_CONDA_ENV": gt.get("conda_env", ""),
+    "GT_VLLM_PORT": str(gt.get("vllm_port", 8123)),
+    "GT_GPU_IDS": gt.get("gpu_ids", "0"),
+    "GT_TP": str(gt.get("tensor_parallel_size", 1)),
+    "GT_EXTRA_ARGS": gt.get("extra_serve_args", "--trust-remote-code"),
+    "MODELS_DIR": ss.get("models_dir", "/models"),
+    "GT_ENV_VARS": env_str,
+}
+for k, v in fields.items():
+    print(f"{k}={shlex.quote(v)}")
+PYEOF
+)"
 
-# Build the command prefix for running inside docker + conda
-# Result: docker exec <container> bash -c 'conda run -n <env> bash -c "..."'
-build_remote_cmd() {
-    local inner_cmd="$1"
-    local cmd=""
-    if [ -n "${GT_CONDA_ENV}" ]; then
-        inner_cmd="/root/miniconda3/bin/conda run --no-capture-output -n ${GT_CONDA_ENV} bash -c \"${inner_cmd}\""
-    fi
-    if [ -n "${GT_CONTAINER}" ]; then
-        cmd="docker exec ${GT_CONTAINER} bash -c '${inner_cmd}'"
+SSH_CMD=(ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 -p "${GT_SSH_PORT}" -i "${GT_SSH_KEY}" "${GT_USER}@${GT_HOST}")
+PID_REMOTE="/tmp/vllm_gt_server.pid"
+LOG_REMOTE="/tmp/vllm_gt_server.log"
+
+run_ssh() {
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        printf 'DRY_RUN ssh:'; printf ' %q' "$@"; printf '\n'
     else
-        cmd="${inner_cmd}"
+        "${SSH_CMD[@]}" "$@"
     fi
-    echo "${cmd}"
 }
 
-case "$ACTION" in
+# Wrap an inner command string for optional conda and docker execution.
+wrap_inner() {
+    local inner="$1"
+    if [ -n "${GT_CONDA_ENV}" ]; then
+        inner="/root/miniconda3/bin/conda run --no-capture-output -n ${GT_CONDA_ENV} bash -c $(printf '%q' "$inner")"
+    fi
+    if [ -n "${GT_CONTAINER}" ]; then
+        printf 'docker exec %s bash -c %s' "${GT_CONTAINER}" "$(printf '%q' "$inner")"
+    else
+        printf '%s' "$inner"
+    fi
+}
+
+case "${ACTION}" in
     start)
-        MODEL="${3:?Usage: e2e_remote_serve.sh start <config.json> <MODEL_DISPLAY_NAME>}"
-        echo ">>> Starting GT server on ${GT_HOST}:${GT_VLLM_PORT} for model ${MODEL}..."
-
-        # Kill any existing vllm process on GT
-        echo "  Killing existing vLLM processes..."
-        KILL_CMD=$(build_remote_cmd "pkill -f vllm.entrypoints || true")
-        ${SSH_CMD} "${KILL_CMD}" 2>/dev/null || true
-        sleep 3
-
-        # Build the vllm serve command
-        SERVE_INNER="CUDA_VISIBLE_DEVICES=${GT_GPU_IDS} ${GT_ENV_VARS} vllm serve ${MODELS_DIR}/${MODEL} --host 0.0.0.0 --port ${GT_VLLM_PORT} --tensor-parallel-size ${GT_TP} ${GT_EXTRA_ARGS}"
-
-        # Start server in background: nohup docker exec ... &
-        echo "  Starting upstream vLLM server..."
-        echo "  Command: ${SERVE_INNER}"
-        if [ -n "${GT_CONTAINER}" ]; then
-            if [ -n "${GT_CONDA_ENV}" ]; then
-                START_CMD="nohup docker exec ${GT_CONTAINER} /root/miniconda3/bin/conda run --no-capture-output -n ${GT_CONDA_ENV} bash -c '${SERVE_INNER}' > /tmp/vllm_gt_server.log 2>&1 &"
-            else
-                START_CMD="nohup docker exec ${GT_CONTAINER} bash -c '${SERVE_INNER}' > /tmp/vllm_gt_server.log 2>&1 &"
-            fi
+        MODEL="${3:?start requires <MODEL_NAME_OR_PATH>}"
+        if [ -d "${MODELS_DIR}/${MODEL}" ] || [ ! -d "$MODEL" ] && [[ "$MODEL" != /* ]]; then
+            MODEL_PATH="${MODELS_DIR}/${MODEL}"
         else
-            START_CMD="nohup bash -c '${SERVE_INNER}' > /tmp/vllm_gt_server.log 2>&1 &"
+            MODEL_PATH="$MODEL"
         fi
-        ${SSH_CMD} "${START_CMD}"
 
-        # Wait for health check
-        echo "  Waiting for GT server health check..."
-        MAX_WAIT=600
+        # Refuse to touch unrelated running servers on the GT port.
+        if [ "${DRY_RUN:-0}" != "1" ] && curl -s --connect-timeout 3 "http://${GT_HOST}:${GT_VLLM_PORT}/health" >/dev/null 2>&1; then
+            if ! run_ssh "$(wrap_inner "test -f ${PID_REMOTE}")"; then
+                echo "ERROR: port ${GT_VLLM_PORT} is already serving but not owned by ${PID_REMOTE}; refusing to kill it." >&2
+                exit 1
+            fi
+            echo "Stopping previous GT server started by this script..."
+            run_ssh "$(wrap_inner "kill \$(cat ${PID_REMOTE}) 2>/dev/null || true")"
+            sleep 3
+        fi
+
+        LAUNCH_INNER="nohup env CUDA_VISIBLE_DEVICES=${GT_GPU_IDS} ${GT_ENV_VARS} vllm serve ${MODEL_PATH} --host 0.0.0.0 --port ${GT_VLLM_PORT} --tensor-parallel-size ${GT_TP} ${GT_EXTRA_ARGS} > ${LOG_REMOTE} 2>&1 & echo \$! > ${PID_REMOTE}"
+        echo ">>> Starting native GT vLLM server on ${GT_HOST}:${GT_VLLM_PORT} for ${MODEL_PATH}"
+        run_ssh "$(wrap_inner "${LAUNCH_INNER}")"
+
+        if [ "${DRY_RUN:-0}" = "1" ]; then
+            exit 0
+        fi
+
         ELAPSED=0
-        while [ $ELAPSED -lt $MAX_WAIT ]; do
-            if curl -s --connect-timeout 5 "http://${GT_HOST}:${GT_VLLM_PORT}/health" > /dev/null 2>&1; then
-                echo "  GT server is ready at ${GT_HOST}:${GT_VLLM_PORT}"
+        MAX_WAIT="${MAX_WAIT_SECONDS:-600}"
+        while [ "${ELAPSED}" -lt "${MAX_WAIT}" ]; do
+            if curl -s -o /dev/null -w '%{http_code}' "http://${GT_HOST}:${GT_VLLM_PORT}/health" | grep -q '^200$'; then
+                echo "GT server is ready at ${GT_HOST}:${GT_VLLM_PORT}"
                 exit 0
             fi
-            echo "  Waiting... (${ELAPSED}s / ${MAX_WAIT}s)"
             sleep 15
             ELAPSED=$((ELAPSED + 15))
+            echo "Waiting... (${ELAPSED}s / ${MAX_WAIT}s)"
         done
-        echo "  GT server failed to start within ${MAX_WAIT}s"
-        echo "  Check logs: ssh ${GT_USER}@${GT_HOST} cat /tmp/vllm_gt_server.log"
+        echo "GT server failed to start within ${MAX_WAIT}s. Check: bash $0 logs ${CONFIG}" >&2
         exit 1
         ;;
 
     stop)
-        echo ">>> Stopping GT server on ${GT_HOST}..."
-        KILL_CMD=$(build_remote_cmd "pkill -f vllm.entrypoints || true")
-        ${SSH_CMD} "${KILL_CMD}" 2>/dev/null || true
-        echo "  GT server stopped"
+        echo ">>> Stopping GT server started by this script on ${GT_HOST}..."
+        run_ssh "$(wrap_inner "if [ -f ${PID_REMOTE} ]; then kill \$(cat ${PID_REMOTE}) 2>/dev/null || true; sleep 3; kill -9 \$(cat ${PID_REMOTE}) 2>/dev/null || true; rm -f ${PID_REMOTE}; fi")"
+        echo "GT server stop requested"
         ;;
 
     status)
-        echo ">>> Checking GT server status at ${GT_HOST}:${GT_VLLM_PORT}..."
-        if curl -s --connect-timeout 5 "http://${GT_HOST}:${GT_VLLM_PORT}/health" > /dev/null 2>&1; then
-            echo "  GT server is running"
+        if curl -sf --connect-timeout 5 "http://${GT_HOST}:${GT_VLLM_PORT}/health" >/dev/null 2>&1; then
+            echo "GT server is healthy at ${GT_HOST}:${GT_VLLM_PORT}"
             exit 0
-        else
-            echo "  GT server is not reachable"
-            exit 1
         fi
+        echo "GT server is not reachable"
+        exit 1
         ;;
 
     logs)
-        echo ">>> Fetching GT server logs..."
-        ${SSH_CMD} "tail -50 /tmp/vllm_gt_server.log 2>/dev/null || echo 'No log file found'"
+        run_ssh "$(wrap_inner "tail -n 50 ${LOG_REMOTE} 2>/dev/null || echo 'No log file found'")"
         ;;
 
     *)
-        echo "Unknown action: $ACTION"
-        echo "Usage: e2e_remote_serve.sh <start|stop|status|logs> <config.json> [MODEL_DISPLAY_NAME]"
+        echo "Unknown action: ${ACTION}" >&2
         exit 1
         ;;
 esac

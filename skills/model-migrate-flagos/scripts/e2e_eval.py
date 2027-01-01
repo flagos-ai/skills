@@ -168,9 +168,23 @@ def wait_for_server(host, port, timeout=600, interval=10):
     return False
 
 
+def get_served_model_id(host, port, fallback_name):
+    """Query /v1/models for the actual served model id (supports arbitrary model paths)."""
+    try:
+        import urllib.request
+        url = f"http://{host}:{port}/v1/models"
+        with urllib.request.urlopen(url, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            if data.get("data"):
+                return data["data"][0]["id"]
+    except Exception:
+        pass
+    return fallback_name if "/" in fallback_name else f"/models/{fallback_name}"
+
+
 def run_inference(host, port, model_name, prompts, eval_cfg, label):
     """Run inference on all prompts and return results dict."""
-    model_path = f"/models/{model_name}"
+    model_path = get_served_model_id(host, port, model_name)
     results = {}
     total = len(prompts)
     for i, prompt in enumerate(prompts):
