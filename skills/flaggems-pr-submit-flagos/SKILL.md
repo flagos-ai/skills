@@ -31,10 +31,10 @@ description: >
 
 ## Rules（违反会导致 PR 被拒）
 
-> 25+ 项检查已由 `check_operator.py` 自动执行（详见下方检查表），以下仅列出**模型需主动注意**的规则。
+> **FlagOS 2.3 / FlagGems v5.5.0 门禁口径：** 官方 `rule-check.yaml` 的 7 项必需 CI 门禁由新增脚本 `scripts/check_ci_v55.py` 直接调用目标 FlagGems 仓库内的 `tools/ci_checks/` 官方脚本核验（详见下方说明）。`check_operator.py` 保留作辅助结构与风格参考（其“KernelGen 首行注释”等旧规则在 v5.5.0 存在已知误报，见 issue #46），最终是否通过 CI 以 `check_ci_v55.py` 和官方 CI 为准。
 
 ### 流程规则
-1. **先跑脚本再 commit** — `check_operator.py --strict` 必须 0 errors
+1. **先跑脚本再 commit** — 先运行 `scripts/check_ci_v55.py` 确保 FlagGems v5.5.0 官方 7 项必需门禁全部 PASS，再跑 `check_operator.py` 查看辅助检查项
 2. **使用规范命名** — 提交前用 `operator_registry.py lookup` 查询
 3. **回填 PR 链接** — PR 创建后必须 `operator_registry.py backfill`
 4. **PR 描述由脚本生成** — `gen_pr_description.py` 输出 JSON，映射到模板（英文）
@@ -116,7 +116,8 @@ CUDA_VISIBLE_DEVICES=<N> python <SCRIPTS_DIR>/submit_operator.py <op> --repo-dir
 - `references/naming.md` — 下划线算子命名规则对照表
 - `references/pr-checklist.md` — 提交前逐项检查清单
 - `references/common-issues.md` — 历史 review 问题汇总
-- `scripts/check_operator.py` — 自动化验证脚本（25+ 检查项）
+- `scripts/check_ci_v55.py` — 编排 FlagGems v5.5.0 官方 `tools/ci_checks/` 7 项必需门禁（JSON 报告，0=PASS）
+- `scripts/check_operator.py` — 辅助静态检查脚本（非官方 CI 判据，部分规则仅作参考）
 - `scripts/check_overload_consistency.py` — 多重载算子 yaml/mark/op_name 一致性检查
 - `scripts/extract_from_worktree.py` — 从 worktree 提取 6 个 PR 文件
 - `scripts/gen_pr_description.py` — PR 描述数据生成
@@ -124,24 +125,51 @@ CUDA_VISIBLE_DEVICES=<N> python <SCRIPTS_DIR>/submit_operator.py <op> --repo-dir
 - `scripts/operator_registry.py` — 规范名查询 + PR 链接回填
 - `scripts/pr_gate_check.sh` — git push 前门禁（PreToolUse hook）
 
-## check_operator.py 自动检查项一览
+## check_ci_v55.py：对齐 FlagGems v5.5.0 官方 CI 门禁（推荐先用）
+
+在 FlagGems v5.5.0 源码树（含 `tools/ci_checks/`）上运行，不依赖 GPU：
+
+```bash
+# 方式 A：本地模式（支持未 commit 的工作区或源码 tarball，检查单个/多个算子）
+python3 <SKILL_DIR>/scripts/check_ci_v55.py --repo-dir $FLAGGEMS_REPO --ops add
+python3 <SKILL_DIR>/scripts/check_ci_v55.py --repo-dir $FLAGGEMS_REPO --ops add,add_
+
+# 方式 B：PR diff 模式（与官方 rule-check.yaml 在 pull_request 上的行为一致）
+python3 <SKILL_DIR>/scripts/check_ci_v55.py --repo-dir $FLAGGEMS_REPO --base <BASE_SHA> --head <HEAD_SHA>
+```
+
+覆盖官方 `rule-check.yaml` 汇总门禁中的 7 项必需检查：
+
+1. `check_operators_yaml.py`（PR 模式下 `--base` 校验**新增算子 ID 的 stage 必须 >= 5.6**；labels 不强制含 `KernelGen`）
+2. `check_init_exports.py`（`__init__.py` 导出与注册一致性）
+3. `check_backend_imports.py`（各厂商后端 import 解析）
+4. `check_kernelgen_tests.py`（测试文件禁止调用 `use_gems()`；官方示例直接 `res_out = flag_gems.<op>(inp)`）
+5. `check_operator_markers.py`（pytest mark 与测试覆盖判定）
+6. `check_aten_operators.py`（aten 名称合法性）
+7. `check_no_torch_fallback.py`（禁止新增行使用 `torch.<op>()` 计算回退，可用行尾 `# allow-torch-compute` 显式豁免；本地模式检查主算子文件全量）
+
+脚本 stdout 输出结构化 JSON（`status: PASS/FAIL`、每项 `returncode` 与 `output_tail`）。CI 中的 `check_api_logs.py`（API 日志约定，如 `"GEMS OP_NAME"`）和 `check_performance_reference.py`（benchmark 覆盖）在官方 CI 中为 **warning-only**，本脚本一并运行展示但不因此失败（可用 `--strict-warnings` 收紧）。
+
+## check_operator.py 辅助检查项（参考，非 CI 判据）
 
 | 检查 | 级别 |
 |------|------|
-| Kernel 文件存在 + KernelGen 首行 | error |
+| Kernel 文件存在 | error |
+| KernelGen 注释（版权头后前 25 行内识别；手写算子可豁免） | warning |
 | 无 print()、无重复函数 | error |
 | ops/__init__.py 注册 + 字母序 | error |
 | _FULL_CONFIG 注册（映射到 wrapper） | error |
 | Fallback 递归检测（kernel 中禁止 torch.<op>()） | error |
 | operators.yaml 完整性 + 唯一性 | error |
 | 测试 pytest mark + import 方式 + gems_assert | error |
+| 测试文件禁止 use_gems()（FlagGems v5.5 官方 CI 规则） | error |
 | gems_assert_close 无 rtol | error |
 | dtype 硬编码检查（需常量或加注释） | error |
 | 私有 API torch._xxx | error |
 | Benchmark pytest mark + op_name + dtype | error |
 | Git commit 无 Co-Authored-By | error |
 | Inplace mark 守卫 | error |
-| yaml/config 一致性交叉验证 | error |
+| yaml/config 一致性交叉验证 | warning |
 | Anti-hack Layer 1 (AST) + Layer 2 (dual execution) | error |
 | 单算子 PR（git diff 验证） | error |
 | @use_tl_extra 未使用桩函数 | error |
@@ -179,6 +207,6 @@ CUDA_VISIBLE_DEVICES=<N> python <SCRIPTS_DIR>/submit_operator.py <op> --repo-dir
 
 ## 强制执行策略（模型必须遵守）
 
-- **check_operator warning = error** — `submit_operator.py` 使用 `--strict` 模式，所有 warning 升级为 error。模型不得手动绕过脚本。
+- **CI 7 项必需门禁 0 失败才允许提交** — `check_ci_v55.py` 任一必需检查失败时必须修复。`check_operator.py` 在 `submit_operator.py --strict` 下的 warning 升级仅作为辅助提示，若遇已知非 CI 误报（如纯手写算子无 KernelGen 首行注释）应如实记录说明，不得伪造 CI 通过结论。
 - **AI 生成代码不可信** — anti-hack Layer 2 (dual-execution) 会验证 kernel 是否真正使用 Triton 计算。如检测到 hack，拦截 PR 不提交该算子。
 - **异常自动记录** — `submit_operator.py` 的 `fatal()` 自动追加事件到 `pr状态记录.md`，无需手动记录。
