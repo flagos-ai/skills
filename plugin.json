@@ -1,0 +1,26 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "flagos-skills",
+  "displayName": "FlagOS Skills",
+  "description": "Agent skills for the FlagOS multi-chip AI inference platform: kernel generation and optimization, model migration, environment verification, performance testing, and developer tooling.",
+  "version": "1.1.0",
+  "author": {
+    "name": "FlagOS Contributors",
+    "url": "https://github.com/flagos-ai"
+  },
+  "homepage": "https://skillhub.flagos.io/",
+  "repository": "https://github.com/flagos-ai/skills",
+  "license": "Apache-2.0",
+  "keywords": [
+    "flagos",
+    "multi-chip",
+    "agent-skills",
+    "claude-skills",
+    "vllm",
+    "triton",
+    "model-migration",
+    "kernel-generation",
+    "gpu",
+    "npu"
+  ]
+}
