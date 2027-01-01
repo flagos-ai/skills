@@ -14,60 +14,65 @@
  limitations under the License.
  -->
 
-# Benchmark Profiles
 
-Default 5-profile matrix covering different workload patterns.
+# Benchmark Profiles and Metric Mapping
+
+Default 5-profile matrix for FlagOS 2.3 (`vllm bench serve`, SGLang profiles are separate).
 
 ## Default Profiles
 
-| Profile | Input Len | Output Len | Num Prompts | Purpose |
-|---------|-----------|------------|-------------|---------|
-| short_prefill_short_decode | 256 | 128 | 100 | Latency-sensitive chat |
-| long_prefill_short_decode | 4096 | 128 | 100 | Summarization / RAG |
-| short_prefill_long_decode | 256 | 1024 | 100 | Long-form generation |
-| long_prefill_long_decode | 4096 | 1024 | 100 | Heavy workload |
-| high_concurrency | 1024 | 512 | 500 | Throughput under load |
+| Profile | Input Len | Output Len | Num Prompts | Default Max Concurrency | Purpose |
+|---|---|---|---|---|---|
+| `short_prefill_short_decode` | 256 | 128 | 100 | 32 | Latency-sensitive chat |
+| `long_prefill_short_decode` | 4096 | 128 | 100 | 32 | Summarization / RAG prefill |
+| `short_prefill_long_decode` | 256 | 1024 | 100 | 32 | Long-form decode |
+| `long_prefill_long_decode` | 4096 | 1024 | 100 | 32 | Heavy workload |
+| `high_concurrency` | 1024 | 512 | 500 | 64 | Throughput under load |
 
-## Key Metrics
+## Command Template
 
-| Metric | Description | Lower is better? |
-|--------|-------------|:-:|
-| Throughput (req/s) | Requests completed per second | No (higher) |
-| Token throughput (tok/s) | Output tokens generated per second | No (higher) |
-| TTFT (Time to First Token) | Latency before first token — prefill speed | Yes |
-| TPOT (Time Per Output Token) | Average inter-token latency — decode speed | Yes |
-| P50 latency | Median end-to-end latency | Yes |
-| P90 latency | 90th percentile latency | Yes |
-| P99 latency | 99th percentile latency (tail) | Yes |
-
-## vllm bench serve Command
+`run_benchmark.py` builds the following vLLM 0.32-compatible command:
 
 ```bash
 vllm bench serve \
-    --host 127.0.0.1 \
-    --port 8000 \
-    --backend openai-chat \
-    --model <model_name> \
-    --tokenizer <model_path> \
-    --dataset-name random \
-    --endpoint /v1/chat/completions \
-    --ignore-eos \
-    --trust-remote-code \
-    --random-input-len <INPUT_LEN> \
-    --random-output-len <OUTPUT_LEN> \
-    --num-prompts <NUM_PROMPTS>
+    --host 127.0.0.1 --port 8000 \
+    --backend openai-chat --endpoint /v1/chat/completions \
+    --model <served_model_id> --tokenizer <model_path> \
+    --dataset-name random --ignore-eos --trust-remote-code \
+    --random-input-len <INPUT_LEN> --random-output-len <OUTPUT_LEN> \
+    --num-prompts <NUM_PROMPTS> --num-warmups 4 \
+    --max-concurrency <MAX_CONCURRENCY> \
+    --percentile-metrics ttft,tpot,e2el \
+    --save-result --result-dir <OUT_DIR> --result-filename <profile>-bench-result.json
 ```
 
-**Note on --model:** Must match the model name registered in the running vllm server.
-Query with: `curl -s http://localhost:8000/v1/models`
+Notes for vLLM 0.32:
+
+- `--percentile-metrics ttft,tpot,e2el` is explicit because vLLM's default is
+  `ttft,tpot,itl` — without `e2el`, E2EL percentile lines are not printed (and only
+  present in saved JSON if computed). Explicit flag covers both JSON and text output.
+- For completions endpoint benchmarking, pass
+  `--extra-args "--backend openai --endpoint /v1/completions"` (note `shlex.split` is
+  used so quoted values in extra args are preserved).
+
+## Metric Mapping
+
+| Skill metric key | Saved JSON field (vLLM 0.32) | Stdout line label |
+|---|---|---|
+| `throughput_req_s` | `request_throughput` | `Request throughput (req/s)` |
+| `throughput_tok_s` | `output_throughput` | `Output token throughput (tok/s)` |
+| `ttft_mean_ms` / `ttft_p99_ms` | `mean_ttft_ms` / `p99_ttft_ms` | `Mean TTFT (ms)` / `P99 TTFT (ms)` |
+| `tpot_mean_ms` / `tpot_p99_ms` | `mean_tpot_ms` / `p99_tpot_ms` | `Mean TPOT (ms)` / `P99 TPOT (ms)` |
+| `latency_mean_ms` / `latency_p99_ms` | `mean_e2el_ms` / `p99_e2el_ms` | `Mean E2EL (ms)` / `P99 E2EL (ms)` |
+| `completed_requests` | `completed` | `Successful requests` |
+
+A profile passes only when `completed == num_prompts`, `failed == 0`, return code is 0
+and throughput is present.
 
 ## Customization
 
-Users may override:
-- **Custom profiles:** different input/output lengths or prompt counts
-- **Custom args:** e.g. `--request-rate` for rate-limited benchmarks
-- **Subset:** run only specific profiles instead of all 5
-
-## Timeout
-
-Each profile: 600s (10 minutes). If exceeded, kill and report partial.
+- `--max-concurrency` on `run_all_benchmarks.py` overrides concurrency for all 5 profiles.
+- `--extra-args` forwards additional `vllm bench serve` flags (e.g. `--request-rate 8`,
+  `--seed 0`, `--temperature 0`).
+- Keep model weights, precision, TP, concurrency and random lengths fixed when comparing
+  native vs FL or release-to-release performance (see FEP-0140 benchmark guidance).

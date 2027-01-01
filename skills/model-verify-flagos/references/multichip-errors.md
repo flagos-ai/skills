@@ -14,36 +14,48 @@
  limitations under the License.
  -->
 
+
 # Multi-Chip Error Classification
 
-When Run A (base stack) passes but Run B (full stack) fails, the error is
-caused specifically by the multi-chip operator/communication stack. Classify by:
+When Run A (native baseline) passes but Run B (FL stack) fails, isolate by component
+using the error patterns below and by per-op dispatch controls.
 
 ## Component Identification
 
 | Error Pattern | Component | Meaning |
 |--------------|-----------|---------|
-| `flag_gems.*not found` / `FlagGems` | FlagGems | Missing op implementation for this model |
-| `Triton compilation error` / `triton` | FlagTree | Backend compiler issue |
-| `flagcx.*failed` / `all_reduce` / `all_gather` | FlagCX | Communication backend error |
-| `vllm_fl.*dispatch` / `platform_plugins` | vllm-plugin-FL | Routing to wrong operator |
-| `NaN` / `inf` / `numerical mismatch` | FlagGems (precision) | Operator precision issue |
-| `Hang during collective op` | FlagCX (deadlock) | Deadlock in communication |
+| `flag_gems` / `FlagGems` / missing ATen op | FlagGems | Operator missing or failed under FlagGems |
+| `Triton` / `triton` / compiler lowering error | FlagTree | Backend compiler / codegen failure |
+| `flagcx` / `all_reduce` / `all_gather` hang | FlagCX | Collective communication failure (only when FLAGCX_PATH set) |
+| `vllm_fl` / `platform_plugins` / OOT dispatch error | vllm-plugin-FL | Platform or operator routing integration |
+| `NaN` / `inf` / garbled or repetitive text | Operator precision | Suspect specific op — narrow via `VLLM_FL_FLAGOS_BLACKLIST` |
 
-## Diff Analysis Truth Table
+## Diff Truth Table
 
-| Run A (base) | Run B (full) | Conclusion | Action |
-|-------------|-------------|------------|--------|
-| PASS | PASS | Full stack works | Use full stack for perf-test |
-| PASS | FAIL | Multi-chip error | Use base stack; report component |
-| FAIL | FAIL (same error) | Base error | Not multi-chip related |
-| FAIL | FAIL (different) | Two issues | Report both separately |
-| FAIL | PASS | Unexpected | Investigate; use full stack |
+| Run A (native, VLLM_PLUGINS="") | Run B (FL, VLLM_PLUGINS=fl) | Conclusion | `recommended_stack` |
+|---|---|---|---|
+| PASS | PASS | Full stack works on tested scope | `full` |
+| PASS | FAIL | Multi-chip stack issue — inspect component | `base` |
+| FAIL | FAIL (same root error) | Base vLLM/runtime/model issue, not multi-chip | `none` |
+| FAIL | FAIL (different error) | Both baseline and stack have issues | `none` |
+| FAIL | PASS | Unusual — check Run A env (e.g. vendor plugins disabled) | investigate |
 
 ## Environment Variables for Stack Control
 
-| Config | Base Stack (OFF) | Full Stack (ON) |
-|--------|-----------------|-----------------|
+| Config | Run A: Native baseline | Run B: FL stack |
+|---|---|---|
+| `VLLM_PLUGINS` | `""` (empty string; **unset would load all plugins**) | `fl` |
 | `USE_FLAGGEMS` | `0` | `1` |
-| `FLAGCX_PATH` | unset | `/tmp/FlagCX` |
-| `VLLM_PLUGINS` | *(default)* | `fl` |
+| `FLAGCX_PATH` | unset | only when intentionally using FlagCX (otherwise unset) |
+| `VLLM_FL_PREFER_ENABLED` | irrelevant (plugin not loaded) | `true` (default; `false` disables FL dispatch) |
+
+## Per-Operator Isolation on vLLM 0.32
+
+When Run B crashes or miscalculates on specific kernels, narrow down without disabling
+the whole plugin:
+
+- `VLLM_FL_FLAGOS_BLACKLIST="op1,op2"` — exclude specific FlagGems ops from FL dispatch.
+- `VLLM_FL_PREFER=vendor` or `reference` — prefer vendor or PyTorch reference backend
+  for A/B precision comparison (`VLLM_FL_PREFER=flagos` is default).
+- Use `vllm-plugin-FL/tools/operator_profile` (FEP-0140 G3) to record operators and
+  shapes exercised during model execution.
