@@ -3,9 +3,16 @@
 **FlagOS** is a fully open-source AI system software stack for heterogeneous AI chips,
 allowing AI models to be developed once and seamlessly ported to a wide range of AI hardware with minimal effort.
 This repository collects reusable **Skills** for FlagOS — injecting domain knowledge, workflow standards,
-and best practices into AI coding agents.
->
+and best practices into AI coding agents (multi-chip model adaptation on Ascend, Hygon, MetaX,
+Iluvatar, T-Head, Kunlunxin, MUSA, NVIDIA and other accelerators).
+
 > [中文版](README_zh.md)
+
+**Install all FlagOS skills in one command** (Claude Code, Cursor, Codex and 40+ agents via [skills.sh](https://skills.sh/)):
+
+```bash
+npx skills add flagos-ai/skills --all
+```
 
 ## What are Skills?
 
@@ -53,6 +60,13 @@ npx skills remove            # Interactive remove
 ```
 
 > **Note:** No prior installation needed — `npx` downloads the [`skills`](https://skills.sh/) CLI automatically.
+>
+> **Clean-install note:** `--all` is non-interactive and installs into every supported agent directory (`--skill '*' --agent '*' -y`). Because it also scans nested folders, it currently installs the internal `template-skill` scaffold from `skill-creator-flagos` as well. For production workflows without the template scaffold, install the skills you need explicitly, e.g.:
+
+```bash
+npx skills add flagos-ai/skills --skill model-migrate-flagos --skill install-stack-flagos \
+  --skill model-verify-flagos --skill perf-test-flagos --skill vllm-plugin-fl-setup-flagos -y
+```
 
 ### Claude Code
 

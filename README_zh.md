@@ -18,6 +18,12 @@
 >
 > [English](README.md)
 
+**一行命令安装全部 FlagOS Skills**（支持 Claude Code、Cursor、Codex 及 40+ 智能体，覆盖多芯适配、国产芯片模型迁移、vLLM/SGLang 插件部署、精度对齐与性能压测）：
+
+```bash
+npx skills add flagos-ai/skills --all
+```
+
 ## 什么是 Skills？
 
 Skills 是一组**文件夹化的能力包**：每个 Skill 通过说明文档、脚本和资源，教会智能体在某一类任务上稳定、可复现地完成工作。每个 Skill 文件夹包含一个 `SKILL.md` 文件（YAML frontmatter + Markdown 正文），作为智能体的详细执行指令。还可包含参考文档、脚本和资源文件。
@@ -59,6 +65,13 @@ npx skills remove            # 交互式移除
 ```
 
 > **提示：** 无需预先安装 — `npx` 会自动下载 [`skills`](https://skills.sh/) CLI。
+>
+> **安装说明：** `--all` 为非交互全量安装（等价 `--skill '*' --agent '*' -y`）。由于扫描器也会发现嵌套目录，`--all` 目前会一并安装 `skill-creator-flagos` 内的 `template-skill` 模板脚手架。若不需要模板目录，可按需指定安装，例如：
+
+```bash
+npx skills add flagos-ai/skills --skill model-migrate-flagos --skill install-stack-flagos \
+  --skill model-verify-flagos --skill perf-test-flagos --skill vllm-plugin-fl-setup-flagos -y
+```
 
 ### Claude Code
 
