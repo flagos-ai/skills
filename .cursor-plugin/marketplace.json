@@ -15,6 +15,7 @@
       "skills": [
         "./skills/flaggems-pr-review-flagos",
         "./skills/flaggems-pr-submit-flagos",
+        "./skills/flagmega-compile-flagos",
         "./skills/flagrelease-entrance-flagos",
         "./skills/gpu-container-setup-flagos",
         "./skills/install-stack-flagos",
