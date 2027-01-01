@@ -1,23 +1,22 @@
 ---
 name: model-migrate-flagos
 description: >
-  Migrate a model from the latest vLLM upstream repository into the vllm-plugin-FL project
-  (pinned at vLLM v0.13.0). Use this skill whenever someone wants to add support for a new
-  model to vllm-plugin-FL, port model code from upstream vLLM, or backport a newly released
-  model. Trigger when the user says things like "migrate X model", "add X model support",
-  "port X from upstream vLLM", "make X work with the FL plugin", or simply
-  "/model-migrate-flagos model_name". The model_name argument uses snake_case
-  (e.g. qwen3_5, kimi_k25, deepseek_v4).
-  Do NOT use for models already supported by vLLM 0.13.0 core, or for
-  multimodal-only components that don't need backporting.
+  Multi-chip model adaptation and migration for FlagOS 2.3 on vllm-plugin-FL (main line
+  vLLM 0.32.0 + plugin v0.5.0; secondary vLLM 0.24.0 + v0.3.1). Port, adapt or enable
+  models on Ascend, Hygon, MetaX, Iluvatar, T-Head, MUSA and NVIDIA accelerators via
+  upstream-native-first enablement and native vs FL token-level E2E checks. Use for
+  multi-chip adaptation or domestic chip deployment. Trigger phrases: 多芯适配, 国产芯片迁移, 跨芯片部署,
+  多芯片适配, multi-chip model, adapt model to Ascend/Hygon/MetaX, migrate X model, Day0 model
+  adaptation, /model-migrate-flagos model_name.
 argument-hint: model_name [upstream_folder] [plugin_folder]
 user-invokable: true
-compatibility: "Requires vLLM 0.13.0, Python 3.8+, GPU with CUDA, vllm-plugin-FL installed via pip install -e"
+compatibility: "Linux, Python 3.10–3.13 (<3.14 per plugin pyproject), vLLM 0.32.0 + vllm-plugin-FL v0.5.0 (or vLLM 0.24.0 + v0.3.1), accelerator runtime"
 metadata:
-  version: "1.0.0"
+  version: "2.3.0"
   author: flagos-ai
-  category: workflow-automation
-  tags: [model-migration, vllm, backport, e2e-verification]
+  category: "Deployment & Release"
+  sub_category: "Model Migration"
+  tags: [model-migration, vllm, flagos-2.3, day0, e2e-verification]
 allowed-tools: "Bash(pytest:*) Bash(python3:*) Bash(git:*) Bash(vllm:*) Bash(cp:*) Bash(curl:*) Bash(bash:*) Bash(test:*) Bash(ls:*) Bash(pip:*) Bash(cd:*) Read Edit Write Glob Grep AskUserQuestion TaskCreate TaskUpdate TaskList TaskGet"
 ---
 
@@ -38,127 +37,123 @@ allowed-tools: "Bash(pytest:*) Bash(python3:*) Bash(git:*) Bash(vllm:*) Bash(cp:
  -->
 
 
-# FL Plugin — Model Migration Skill
+# FL Plugin — Model Migration / Enablement Skill (FlagOS 2.3)
+
+Enable a target model on **vllm-plugin-FL** aligned with **FlagOS 2.3 GA** and prove it
+against a **native vLLM** baseline.
+
+## Critical Mindset Shift for FlagOS 2.3 (vLLM 0.32)
+
+The old version of this skill targeted vLLM `0.13.0` and copied upstream model files
+into `vllm_fl/models/`. In FlagOS 2.3, `vllm-plugin-FL@v0.5.0` explicitly states:
+
+> Model configs and classes that are native in vLLM 0.32.0 and Transformers 5 are not
+> duplicated here.
+
+At tag `v0.5.0`, `vllm_fl/models/` contains only a handful of vendor-specific overrides
+(e.g. `deepseek_v4.py`, `glm_moe_dsa.py` registered for Ascend in `register_model()`),
+while other models run via upstream vLLM classes plus FL platform, dispatch, operator
+and patch integration.
+
+Therefore follow **upstream-native-first**:
+
+| Track | When | What to modify |
+|---|---|---|
+| **Track A (default)** — Upstream-native enablement | Model/arch class already exists in target vLLM (`0.32.0` main or `0.24.0` secondary) | Do **not** duplicate model class. Adapt operator dispatch (`VLLM_FL_*` policies), FlagGems / FlagGems-vllm coverage or fallbacks, quantization/OOT hooks, attention/runner config or vendor patch modules. |
+| **Track B (conditional)** — FL model override/subclass | Upstream model class needs FL-specific behavior for a model arch or vendor (like Ascend `DeepseekV4ForCausalLM` in v0.5.0) | Minimal subclass in `vllm_fl/models/<model>.py` importing base class from `vllm.*` where possible, registered narrowly in `register_model()` (scoped by `vendor_name` when vendor-specific). |
+| **Legacy backport (explicit request only)** — vLLM 0.24 line | User explicitly targets `vLLM 0.24.0` + `vllm-plugin-FL v0.3.1` | Re-derive compatibility diffs against tag `v0.24.0` source. **Never** apply the 0.13.0 patch catalog blindly. |
+
+> **GA tag vs development branch:** For FlagOS 2.3 GA reproducibility, pin release tags `v0.5.0` (vLLM `0.32.0`) or `v0.3.1` (vLLM `0.24.0`) and plugin dist `0.5.0`/`0.3.1`. Development branches such as `0.5.0-dev` (referenced in plugin README examples) or `main` are moving pre-release targets — use them only when the user explicitly tests unreleased features, record the exact commit SHA (`git rev-parse HEAD`) and re-run `validate_migration.py` and E2E A/B checks against that pinned commit.
 
 ## Usage
 
 ```
-/model-migrate-flagos <model_name> [upstream_folder] [plugin_folder]
+/model-migrate-flagos <model_name> [upstream_folder] [plugin_folder] [--vllm-version 0.32.0|0.24.0]
 ```
 
-| Argument | Required | Default |
+| Parameter | Default | Meaning |
 |---|---|---|
-| `model_name` | Yes | — |
-| `upstream_folder` | No | `/tmp/vllm-upstream-ref` |
-| `plugin_folder` | No | current working directory |
+| `model_name` | required | Model name / file stem in snake_case (e.g. `qwen3_6`, `glm5`) |
+| `upstream_folder` | `/tmp/vllm-upstream-ref` | Local upstream vLLM checkout at tag `v{{vllm_version}}` |
+| `plugin_folder` | current working directory | Local `vllm-plugin-FL` checkout (tag `v0.5.0` or `v0.3.1`) |
+| `--vllm-version` | `0.32.0` (main) | Target vLLM base version: `0.32.0` → plugin `v0.5.0`; `0.24.0` → plugin `v0.3.1` |
+
+## Authoritative Sources
+
+- FlagOS 2.3 GA manifest: `https://github.com/flagos-ai/community/blob/main/release/2.3/release-2.3.yaml`
+  (plugin `v0.3.1` for vLLM 0.24.0; plugin `v0.5.0` for vLLM 0.32.0; FlagGems-vllm `v0.3.0`).
+- Plugin tag `v0.5.0` source: `vllm_fl/__init__.py` (`register()` and `register_model()`),
+  `vllm_fl/dispatch/README.md` (env vars and per-op policy), `tools/adaptation-gate-cases/README.md`
+  (gate matrix), `tools/operator_profile/README.md` (operator/shape profiling — shipped in source checkout, not wheel).
+- FEP-0140: `https://github.com/flagos-ai/community/blob/main/fep/sig-framework/0140-vllm-multi-version-platform-compatibility.md`.
 
 ## Execution
 
-### Step 1: Parse arguments and validate paths
+### Step 1: Parse Arguments and Confirm Target Line
 
-Extract from user input:
-- `{{model_name}}` = first argument (required, snake_case)
-- `{{upstream_folder}}` = second argument or `/tmp/vllm-upstream-ref`
-- `{{plugin_folder}}` = third argument or current working directory
+- `{{model_name}}` = first argument (required).
+- `{{upstream_folder}}` = second positional arg or `/tmp/vllm-upstream-ref`.
+- `{{plugin_folder}}` = third positional arg or current working directory (must exist).
+- `{{vllm_version}}` = `0.32.0` unless user asks for `0.24.0`; `{{plugin_tag}}` = `v0.5.0` (`v0.3.1` for 0.24.0).
 
-If `{{upstream_folder}}` doesn't exist, ask user whether to clone it. If `{{plugin_folder}}` doesn't exist, error out.
+Confirm with user the target line, `plugin_folder` and model weights path before changing code.
 
-**→ Tell user**: Confirm parsed model name and paths.
+### Step 2: Load References and Resolve Placeholders
 
-### Step 2: Load references and resolve placeholders
+Read:
+- `references/procedure.md` — 11-step procedure for Track A / Track B
+- `references/operational-rules.md` — GPU resource safety, communication and debugging rules
+- `references/compatibility-patches.md` — **legacy 0.13 archive + 2.3 notes** (do not apply 0.13 patches to 2.3)
 
-Read these files (relative to this SKILL.md):
-- `references/procedure.md` — step-by-step migration procedure
-- `references/compatibility-patches.md` — 0.13.0 patch catalog
-- `references/operational-rules.md` — communication, TaskList, bash rules, resilience
+Scripts used by the procedure (in `scripts/`):
+- `validate_migration.py` — AST/registration checks against target vLLM (`--expected-vllm {{vllm_version}}`)
+- `benchmark.sh` — temporary server + FEP-0140-style `vllm bench serve` random benchmark
+- `serve.sh` — local FL server (`VLLM_PLUGINS=fl` by default; optional TP/port/extra args)
+- `request.sh` — chat smoke request (queries `/v1/models` for actual served model ID)
+- `e2e_eval.py` — token-level E2E comparison (queries `/v1/models` on GT and local)
+- `e2e_config.template.json` — E2E template (GT uses `VLLM_PLUGINS: ""`, local uses FL)
+- `e2e_remote_serve.sh` — remote GT lifecycle with PID file (`DRY_RUN=1` preview supported)
 
-The procedure references executable scripts in `scripts/`:
-- `scripts/validate_migration.py` — automated code review (Step 6)
-- `scripts/benchmark.sh` — benchmark verification (Step 9)
-- `scripts/serve.sh` — serve model locally (Step 10.1, also used for E2E)
-- `scripts/request.sh` — test request (Step 10.2)
-- `scripts/e2e_eval.py` — E2E correctness verification (Step 11)
-- `scripts/e2e_test_prompts.json` — test prompts for E2E (5 text + 5 multimodal)
-- `scripts/e2e_config.template.json` — E2E config template (copy to `e2e_config.json` and fill in)
-- `scripts/e2e_remote_serve.sh` — manage GT server on remote machine via SSH
+Resolve placeholders: `{{model_name}}`, `{{model_name_lower}}`, `{{MODEL_DISPLAY_NAME}}`,
+`{{ModelClassName}}` (from actual upstream class), `{{model_type}}` (from HF `config.json`),
+`{{ConfigClassName}}` (only if a config bridge is genuinely needed), `{{skill_root}}`
+(absolute path of this skill directory), `{{vllm_version}}`, `{{plugin_tag}}`.
 
-Then investigate upstream source + HuggingFace to resolve all placeholders:
+### Step 3: Execute Procedure
 
-| Placeholder | How to derive |
-|---|---|
-| `{{model_name}}` | Direct from argument |
-| `{{model_name_lower}}` | Lowercase of model_name (usually identical, e.g. `qwen3_5`) — used in file paths |
-| `{{MODEL_DISPLAY_NAME}}` | From upstream code or HF model card |
-| `{{ModelClassName}}` | From upstream model class (PascalCase) |
-| `{{model_type}}` | From HF config.json `model_type` field |
-| `{{ConfigClassName}}` | From upstream or derive from model_type |
-| `{{skill_root}}` | Absolute path to this skill's folder (the directory containing this SKILL.md) |
-
-Naming conventions vary per model — always verify from actual source, never guess.
-
-**→ Tell user**: Present all resolved values. Use AskUserQuestion if anything is ambiguous.
-
-### Step 3: Execute procedure
-
-With placeholders resolved, execute every step in `procedure.md` sequentially. Apply patches from `compatibility-patches.md` during the copy-then-patch step. Follow `operational-rules.md` throughout.
-
-**→ Tell user**: Before starting, output a numbered plan. Report progress at each step boundary.
-
-## Scripts Reference
-
-| Script | Step | Description |
-|---|---|---|
-| `validate_migration.py` | 6 | Automated import/API/registration checks |
-| `benchmark.sh` | 9 | `vllm bench throughput` with dummy weights |
-| `serve.sh` | 10, 11 | Start local vLLM server (port 8122, `VLLM_FL_PREFER_ENABLED=false`) |
-| `request.sh` | 10 | Quick smoke-test request |
-| `e2e_eval.py` | 11 | Token-level comparison vs upstream GT server |
-| `e2e_test_prompts.json` | 11 | 5 text + 5 multimodal test prompts |
-| `e2e_config.template.json` | 11 | Config template (GT machine, local port, eval params) |
-| `e2e_remote_serve.sh` | 11 | SSH-based GT server lifecycle (start/stop/status/logs) |
+Run `procedure.md` steps sequentially following `operational-rules.md`. Before starting,
+output a numbered plan and report progress at step boundaries.
 
 ## Examples
 
-**Example 1: Typical new model**
+**Example 1 — Model already in vLLM 0.32.0 (typical Day0/2.3 case):**
 ```
-User says: "/model-migrate-flagos kimi_k25"
+User: /model-migrate-flagos qwen3_6
 Actions:
-  1. Parse → model_name=kimi_k25, defaults for upstream/plugin paths
-  2. Clone upstream, find vllm/model_executor/models/kimi_k25.py
-  3. Discover it wraps DeepseekV2 → follow kimi_k25 (wrapper) pattern
-  4. Copy file, apply P1+P2 patches, create config bridge
-  5. Register, validate, test, benchmark, serve+request
-  6. E2E verification against upstream GT
-Result: kimi_k25 fully working in plugin, all 11 steps passed
+  1. Target vLLM 0.32.0 + plugin v0.5.0; inspect installed vLLM model registry.
+  2. Model exists upstream → Track A (no copy into vllm_fl/models/).
+  3. Run with VLLM_PLUGINS=fl on platform; profile operators with tools/operator_profile.
+  4. Fix specific dispatch/FlagGems gaps (or verify platform policy); run unit + adaptation-gate tests.
+  5. Compare VLLM_PLUGINS="" native GT vs VLLM_PLUGINS=fl local via serve.sh + e2e_eval.py.
 ```
 
-**Example 2: Re-run after upstream update**
+**Example 2 — Vendor-specific model adapter needed (Track B):**
 ```
-User says: "migrate qwen3_5 again, upstream updated"
+User: Add FL override for deepseek_v4 on Ascend
 Actions:
-  1. Idempotent re-run — overwrite existing files with fresh upstream copy
-  2. Re-apply patches, re-validate, re-test
-  3. Re-run E2E to confirm no regression
-Result: qwen3_5 updated to match latest upstream, no regressions
+  1. Subclass upstream vLLM model in vllm_fl/models/deepseek_v4.py, override only adapter methods.
+  2. Register ModelRegistry.register_model("DeepseekV4ForCausalLM", "vllm_fl.models.deepseek_v4:DeepseekV4ForCausalLM")
+     inside register_model() under vendor_name == "ascend" (matching v0.5.0 pattern).
+  3. Run validate_migration.py --expected-vllm 0.32.0, unit tests and E2E against native baseline.
 ```
 
 ## Troubleshooting
 
-**General principle**: When any runtime error occurs, **first compare vLLM upstream code** against both the plugin adaptation and the installed 0.13.0 environment. The diff is the fastest path to root cause. See `operational-rules.md § Debugging Priority: Upstream-First` for the full protocol.
-
 | Problem | Typical Cause | Fix |
 |---|---|---|
-| `ImportError` after copy-then-patch | Missing P1 fix (relative→absolute imports) | Verify all `from .xxx` converted to `from vllm.*` or `from vllm_fl.*` |
-| `AttributeError: module 'vllm' has no attribute X` | API doesn't exist in 0.13.0 | Check P3 in compatibility-patches.md; stub or remove |
-| Config not recognized by vLLM | model_type mismatch or config bridge missing | Verify `_CONFIG_REGISTRY[model_type]` matches HF config.json exactly |
-| Registration has no effect | Class name or import path typo | Compare with existing registrations in `__init__.py` |
-| Benchmark `KeyError` on config field | Config bridge missing a field | Compare upstream config class vs bridge; add missing fields with defaults |
-| Benchmark/Serve fails with OOM or "insufficient memory" | GPUs occupied by other processes | Kill GPU processes: `nvidia-smi --query-compute-apps=pid --format=csv,noheader \| xargs -r kill -9` then retry. **Never skip these steps.** |
-| Model outputs garbled/gibberish text | `ColumnParallelLinear` used for merged projections with different sub-dimensions (TP sharding mismatch) | Override `__init__` to use `MergedColumnParallelLinear(output_sizes=[...])`. See P8 in compatibility-patches.md |
-| `AssertionError: Duplicate op name` | Child class imports custom op from different module path than parent | Use same import path as parent module (e.g. `vllm_fl.ops.fla` not `vllm_fl.models.fla_ops`). See P11 |
-| `AttributeError` on `fused_recurrent_*` during CUDA graph warmup | `__init__` override with `nn.Module.__init__(self)` missed attributes used by inherited `_forward_core` | Create ALL attributes from parent's `__init__`, especially custom ops. See P12 |
-| E2E: local server not reachable | `serve.sh` port doesn't match `e2e_config.json` local port | Ensure both use same port (default 8122) |
-| E2E: GT server not reachable | GT machine down or docker/conda env wrong | Check `e2e_remote_serve.sh status` or SSH manually |
-| E2E: early token divergence (first 5 tokens) | Weight loading bug, TP sharding error | Check `load_weights`, `stacked_params_mapping`, MergedColumnParallelLinear |
-| E2E: late minor divergence (token #15+) | Numerical noise from different op implementations | Usually acceptable; document in report |
-| `resolve_op` fails with `VLLM_FL_PREFER_ENABLED=false` | Op not registered in dispatch, no fallback | Add try/except fallback to `flag_gems` in op import code |
+| Model runs identically with or without plugin | `VLLM_PLUGINS` unset or `VLLM_FL_PREFER_ENABLED=false` on local side | Explicitly use `VLLM_PLUGINS=fl` and default `VLLM_FL_PREFER_ENABLED=true` on local FL server; `VLLM_PLUGINS=""` on native GT |
+| `ImportError` in copied/custom model | Missing symbol in target vLLM tag or relative import escaping `vllm_fl` | Check against installed target vLLM (`{{vllm_version}}`) source — never assume 0.13 APIs |
+| E2E `model not found` error | Served model id differs from `/models/<name>` | `e2e_eval.py` and `request.sh` now query `/v1/models` automatically; verify server started |
+| Registration has no effect | Wrong arch string or class path, or silently swallowed exception | Compare `ModelRegistry.register_model` arch string with HF `architectures`; do not wrap registration in bare `except: pass` |
+| GPUs already occupied before benchmark | Other jobs/users running | **Never `kill -9` unknown processes.** Check occupancy with vendor SMI tool and ask user, or set `CUDA_VISIBLE_DEVICES` / `BENCH_PORT` to free resources |
+| E2E diverges after first few tokens | Weight mapping, TP sharding or FlagGems op precision | Narrow with `VLLM_FL_FLAGOS_BLACKLIST` per-op exclusion and `tools/operator_profile`; early divergence (<5 tokens) is a blocker |
