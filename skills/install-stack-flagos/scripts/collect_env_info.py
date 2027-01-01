@@ -20,11 +20,31 @@ Run INSIDE the container. Outputs JSON with python version, glibc version,
 architecture, and GPU vendor (if detectable).
 """
 
+import glob
 import json
 import os
 import platform
+import shutil
 import subprocess
 import sys
+
+# Order mirrors FlagCX plugin/torch/_build_config.py _PLATFORM_COMMANDS:
+# specific vendor tools before CUDA-compatible tools such as rocm-smi/nvidia-smi.
+CLI_VENDOR_CHECKS = [
+    ("ixsmi", "iluvatar"),
+    ("cnmon", "cambricon"),
+    ("mx-smi", "metax"),
+    ("hy-smi", "hcu"),
+    ("xpu-smi", "kunlunxin"),
+    ("mthreads-gmi", "mthreads"),
+    ("npu-smi", "ascend"),
+    ("tsm_smi", "tsingmicro"),
+    ("efsmi", "enflame"),
+    ("rocm-smi", "amd"),
+    ("ppu-smi", "ppu"),
+    ("nvidia-smi", "nvidia"),
+    ("pt-smi", "sunrise"),
+]
 
 
 def get_python_version():
@@ -51,41 +71,48 @@ def get_glibc_version():
     return None
 
 
-def get_arch():
-    return platform.machine()
-
-
 def detect_vendor():
-    """Quick GPU vendor detection inside container."""
-    checks = [
-        ("nvidia-smi", "nvidia"),
-        ("npu-smi info -l", "ascend"),
-        ("mx-smi -L", "metax"),
-        ("ixsmi -L", "iluvatar"),
-    ]
-    for cmd, vendor in checks:
+    """Detect accelerator vendor using vendor CLI tools in priority order."""
+    for cmd, vendor in CLI_VENDOR_CHECKS:
+        if shutil.which(cmd) is None:
+            continue
         try:
-            r = subprocess.run(cmd, shell=True, capture_output=True, timeout=5)
-            if r.returncode == 0 and r.stdout.strip():
+            r = subprocess.run([cmd, "--help"] if cmd == "ixsmi" else [cmd],
+                               capture_output=True, text=True, timeout=5)
+            # CLI presence is enough for mapping; some tools need root args and return non-zero.
+            if r.returncode == 0 or r.stdout.strip() or r.stderr.strip():
                 return vendor
         except Exception:
             continue
 
-    # Check for Hygon DCU
-    import glob
-    dtk_paths = glob.glob("/opt/dtk-*/bin/rocm-smi")
-    if dtk_paths:
+    # Hygon DTK installations without hy-smi on PATH
+    if glob.glob("/opt/dtk-*/bin/rocm-smi") or glob.glob("/opt/dtk/bin/rocm-smi"):
+        return "hcu"
+    if "/opt/dtk" in " ".join(glob.glob("/opt/dtk*")):
         return "hcu"
 
-    # Check for AMD ROCm (non-Hygon)
-    if os.path.exists("/opt/rocm/bin/rocm-smi"):
+    if shutil.which("rocminfo") or glob.glob("/opt/rocm*/bin/rocminfo"):
         return "amd"
+
+    # Torch device fallback for environments still without vendor CLI tools on PATH
+    try:
+        import torch
+        if hasattr(torch, "npu") and torch.npu.is_available():
+            return "ascend"
+        if hasattr(torch, "musa") and torch.musa.is_available():
+            return "mthreads"
+        if torch.cuda.is_available():
+            name = torch.cuda.get_device_name(0).lower()
+            if "hygon" in name or "dcu" in name or "bw" in name:
+                return "hcu"
+            return "nvidia"
+    except Exception:
+        pass
 
     return "unknown"
 
 
 def get_disk_free_gb(path="/"):
-    """Get free disk space in GB."""
     try:
         st = os.statvfs(path)
         return round(st.f_bavail * st.f_frsize / (1024**3), 1)
@@ -97,7 +124,7 @@ def main():
     result = {
         "python_version": get_python_version(),
         "glibc_version": get_glibc_version(),
-        "arch": get_arch(),
+        "arch": platform.machine(),
         "vendor": detect_vendor(),
         "disk_free_gb": get_disk_free_gb(),
     }

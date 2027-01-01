@@ -15,86 +15,103 @@
 # limitations under the License.
 
 """
-Validate all installed packages and produce a structured report.
-Run INSIDE the container. Outputs JSON with per-package status.
+Validate installed FlagOS 2.3 packages and produce a structured JSON report.
+Run INSIDE the container.
 """
 
+import argparse
 import importlib
 import json
-import subprocess
 import sys
+from importlib import metadata
+
+EXPECTED_PLUGIN_BY_VLLM = {
+    "0.32.0": "0.5.0",
+    "0.24.0": "0.3.1",
+}
 
 
-def check_import(module_name):
-    """Try importing a module. Returns (success, version_or_error)."""
+def dist_version(dist_name):
+    try:
+        return metadata.version(dist_name)
+    except metadata.PackageNotFoundError:
+        return None
+    except Exception:
+        return None
+
+
+def check_import(module_name, dist_name=None):
+    """Import module for real; returns dict with importable, version, error."""
+    dist_name = dist_name or module_name
+    version = dist_version(dist_name)
     try:
         mod = importlib.import_module(module_name)
-        version = getattr(mod, "__version__", None)
-        if version is None:
-            # Try pip show
-            r = subprocess.run(
-                [sys.executable, "-m", "pip", "show", module_name],
-                capture_output=True, text=True, timeout=10
-            )
-            for line in r.stdout.split("\n"):
-                if line.startswith("Version:"):
-                    version = line.split(":", 1)[1].strip()
-                    break
-        return True, version
+        if not version:
+            version = getattr(mod, "__version__", None)
+        return {"importable": True, "version": version}
     except Exception as e:
-        return False, f"{type(e).__name__}: {e}"
+        return {"importable": False, "version": version, "error": f"{type(e).__name__}: {e}"}
 
 
-def check_vllm():
-    ok, ver = check_import("vllm")
-    result = {"importable": ok, "version": ver}
-    if ok:
-        result["version_match"] = ver == "0.13.0"
+def check_vllm(expected_vllm):
+    result = check_import("vllm", "vllm")
+    ver = result.get("version")
+    result["expected_version"] = expected_vllm
+    result["version_match"] = bool(
+        ver and expected_vllm and str(ver).split("+")[0] == expected_vllm
+    )
     return result
 
 
 def check_flagtree():
-    """FlagTree replaces triton — check via triton import path."""
-    result = {"importable": False, "version": None}
+    """FlagTree provides the triton module; verify flagtree dist and triton import."""
+    result = check_import("triton", "flagtree")
+    result["flagtree_version"] = dist_version("flagtree")
     try:
-        import triton
-        path = str(triton.__path__)
-        result["importable"] = True
-        result["triton_path"] = path
-        result["is_flagtree"] = "flagtree" in path.lower() or "flag_tree" in path.lower()
-        # Get version from pip
-        r = subprocess.run(
-            [sys.executable, "-m", "pip", "show", "flagtree"],
-            capture_output=True, text=True, timeout=10
-        )
-        for line in r.stdout.split("\n"):
-            if line.startswith("Version:"):
-                result["version"] = line.split(":", 1)[1].strip()
-                break
+        mod = importlib.import_module("triton")
+        result["triton_version"] = getattr(mod, "__version__", None)
+        result["triton_path"] = str(getattr(mod, "__file__", ""))
     except Exception as e:
-        result["error"] = f"{type(e).__name__}: {e}"
+        result["triton_error"] = f"{type(e).__name__}: {e}"
+    result["is_flagtree"] = result.get("flagtree_version") is not None and result["importable"]
     return result
 
 
 def check_flaggems():
-    ok, ver = check_import("flag_gems")
-    return {"importable": ok, "version": ver if ok else None, "error": ver if not ok else None}
+    return check_import("flag_gems", "flag_gems")
 
 
 def check_flagcx():
-    ok, ver = check_import("flagcx")
-    return {"importable": ok, "version": ver if ok else None, "error": ver if not ok else None}
+    result = check_import("flagcx", "flagcx")
+    if not result.get("version"):
+        result["version"] = dist_version("flagcx")
+    return result
 
 
-def check_vllm_plugin_fl():
+def select_eps(eps, group, name):
+    """Select entry points compatibly across Python 3.10-3.13 (no .get())."""
+    if hasattr(eps, "select"):
+        return list(eps.select(group=group, name=name))
+    return [e for e in eps.get(group, []) if e.name == name]
+
+
+def check_vllm_plugin_fl(expected_plugin):
     result = {"importable": False, "registered": False}
-    try:
-        result["importable"] = True
+    imp = check_import("vllm_fl", "vllm-plugin-fl")
+    result["importable"] = imp["importable"]
+    result["version"] = imp.get("version")
+    if not imp["importable"]:
+        result["error"] = imp.get("error")
+        return result
 
-        from importlib.metadata import entry_points
-        eps = entry_points()
-        platform_eps = [e for e in eps.get("vllm.platform_plugins", []) if e.name == "fl"]
-        general_eps = [e for e in eps.get("vllm.general_plugins", []) if e.name == "fl"]
+    ver = result.get("version")
+    result["expected_version"] = expected_plugin
+    result["version_match"] = bool(ver and expected_plugin and str(ver).split("+")[0] == expected_plugin)
+
+    try:
+        eps = metadata.entry_points()
+        platform_eps = select_eps(eps, "vllm.platform_plugins", "fl")
+        general_eps = select_eps(eps, "vllm.general_plugins", "fl")
         result["registered"] = bool(platform_eps and general_eps)
         result["platform_plugins"] = len(platform_eps)
         result["general_plugins"] = len(general_eps)
@@ -104,31 +121,43 @@ def check_vllm_plugin_fl():
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Validate FlagOS packages")
+    parser.add_argument("--expected-vllm", default="0.32.0", help="Expected base vLLM version (0.32.0 or 0.24.0)")
+    parser.add_argument("--expected-plugin", default=None, help="Expected vllm-plugin-FL version")
+    parser.add_argument("--vendor", default="unknown", help="Vendor key (informational)")
+    parser.add_argument("--require-flagcx", action="store_true", help="Count FlagCX import in PASS status")
+    args = parser.parse_args()
+
+    expected_plugin = args.expected_plugin or EXPECTED_PLUGIN_BY_VLLM.get(args.expected_vllm, "0.5.0")
     report = {
-        "vllm": check_vllm(),
+        "vendor": args.vendor,
+        "vllm": check_vllm(args.expected_vllm),
         "flagtree": check_flagtree(),
         "flaggems": check_flaggems(),
         "flagcx": check_flagcx(),
-        "vllm_plugin_fl": check_vllm_plugin_fl(),
+        "vllm_plugin_fl": check_vllm_plugin_fl(expected_plugin),
     }
 
-    # Determine overall status
-    gate_ok = (
-        report["vllm"].get("importable") and
-        report["vllm_plugin_fl"].get("importable") and
-        report["vllm_plugin_fl"].get("registered")
+    gate_ok = bool(
+        report["vllm"]["importable"]
+        and report["vllm"]["version_match"]
+        and report["vllm_plugin_fl"]["importable"]
+        and report["vllm_plugin_fl"]["registered"]
+        and report["vllm_plugin_fl"]["version_match"]
     )
-    all_ok = gate_ok and all(
-        report[pkg].get("importable")
-        for pkg in ["flagtree", "flaggems", "flagcx"]
+    core_ok = bool(
+        gate_ok
+        and report["flaggems"]["importable"]
+        and report["flagtree"]["importable"]
+        and report["flagtree"]["is_flagtree"]
+        and (report["flagcx"]["importable"] or not args.require_flagcx)
     )
+    status = "PASS" if core_ok else ("PARTIAL" if gate_ok else "FAIL")
 
-    report["overall"] = {
-        "status": "PASS" if all_ok else ("PARTIAL" if gate_ok else "FAIL"),
-        "gate_passed": gate_ok,
-    }
-
-    print(json.dumps(report, indent=2))
+    report["status"] = status
+    report["gate_passed"] = gate_ok
+    report["overall"] = {"status": status, "gate_passed": gate_ok}
+    print(json.dumps(report, indent=2, ensure_ascii=False))
     return 0 if gate_ok else 1
 
 
