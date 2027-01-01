@@ -94,7 +94,7 @@ def detect_vendor():
     if shutil.which("rocminfo") or glob.glob("/opt/rocm*/bin/rocminfo"):
         return "amd"
 
-    # Torch device fallback for environments still without vendor CLI tools on PATH
+    # Torch device fallback for environments without vendor CLI tools on PATH
     try:
         import torch
         if hasattr(torch, "npu") and torch.npu.is_available():
