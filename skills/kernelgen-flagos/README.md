@@ -102,7 +102,7 @@ KernelGen automatically detects whether the project is a FlagGems repository, a 
 
 * **Use Case 3**: Send a prompt to specialize the CUDA-implemented Kernel for Huawei Ascend for the FlagGems project：
 
-  1. Preinstall [FlagGems](https://docs.flagos.io/projects/FlagGems/en/latest/getting_started/install.html#).
+  1. Preinstall [FlagGems](https://docs.flagos.io/projects/FlagGems/en/latest/).
 
      **Note**: Please install from source via git clone.
 
