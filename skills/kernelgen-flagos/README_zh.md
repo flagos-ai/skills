@@ -121,8 +121,7 @@ KernelGen 会自动检测项目是 FlagGems 仓库、vLLM 仓库还是其他类�
 
 * **使用案例 3**：发送提示词，为 FlagGems 项目将 CUDA 实现的算子特化至华为昇腾（Huawei Ascend）：
 
-  1. 预先安装 [FlagGems](https://docs.flagos.io/projects/FlagGems/en/latest/)。
-
+  1. 预先安装 [FlagGems](https://docs.flagos.io/projects/FlagGems/en/latest/getting-started/install.html)。
      **注意**：请通过 git clone 从源码安装。
 
   2. 发送提示词以迁移算子，例如：
